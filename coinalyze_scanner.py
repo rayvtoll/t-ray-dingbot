@@ -1,194 +1,217 @@
-from datetime import datetime, timedelta
-from decouple import config, Csv
-from functools import cached_property
+"""Async Coinalyze scanner for 5m aggregated BTC futures liquidations."""
 
-from discord_client import USE_DISCORD
+from __future__ import annotations
 
-if USE_DISCORD:
-    from discord_client import (
-        get_discord_table,
-        DISCORD_CHANNEL_LIQUIDATIONS_ID,
-        DISCORD_CHANNEL_HEARTBEAT_ID,
-    )
+from datetime import datetime
+from typing import List, Optional
+
+import aiohttp
+
+from config import BotConfig
+from discord_client import DiscordNotifier, get_discord_table
 from logger import logger
-from misc import Candle, DiscordMessage, Liquidation, LiquidationSet
-import requests
-from typing import List
+from misc import Candle, Liquidation, LiquidationSet
 
-
-COINALYZE_SECRET_API_KEY = config("COINALYZE_SECRET_API_KEY")
 COINALYZE_LIQUIDATION_URL = "https://api.coinalyze.net/v1/liquidation-history"
 FUTURE_MARKETS_URL = "https://api.coinalyze.net/v1/future-markets"
-
-MINIMAL_NR_OF_LIQUIDATIONS = config("MINIMAL_NR_OF_LIQUIDATIONS", default="1", cast=int)
-logger.info(f"{MINIMAL_NR_OF_LIQUIDATIONS=}")
-MINIMAL_LIQUIDATION = config("MINIMAL_LIQUIDATION", default="2000", cast=int)
-logger.info(f"{MINIMAL_LIQUIDATION=}")
-N_MINUTES_TIMEDELTA = config("N_MINUTES_TIMEDELTA", default="5", cast=int)
-logger.info(f"{N_MINUTES_TIMEDELTA=}")
-INTERVAL = config("INTERVAL", default="5min")
-logger.info(f"{INTERVAL=}")
-LIQUIDATION_DAYS = config(
-    "LIQUIDATION_DAYS", cast=Csv(int), default="0,1,2,3,4"
-)  # Monday to Friday
-logger.info(f"{LIQUIDATION_DAYS=}")
+PER_MARKET_MIN_LIQ = 100.0
+SYMBOL_CHUNK_SIZE = 20
 
 
 class CoinalyzeScanner:
-    """Scans coinalyze to notify for changes in open interest and liquidations through
-    text to speech"""
+    """Fetches and aggregates 5m BTC futures liquidations across all Coinalyze BTCUSD* markets."""
 
-    def __init__(self, now: datetime, liquidation_set: LiquidationSet) -> None:
-        self.now = now
+    def __init__(
+        self,
+        cfg: BotConfig,
+        liquidation_set: LiquidationSet,
+        notifier: DiscordNotifier,
+    ) -> None:
+        self.cfg = cfg
         self.liquidation_set = liquidation_set
-        self.exchange = None
+        self.notifier = notifier
+        self._symbols: List[str] = []
+        self._session: Optional[aiohttp.ClientSession] = None
 
     @property
-    def params(self) -> dict:
-        """Returns the parameters for the request to the API"""
-        rounded_now: datetime = self.now.replace(second=0, microsecond=0)
-        return {
-            "symbols": self.symbols,
-            "from": int(
-                datetime.timestamp(rounded_now - timedelta(minutes=N_MINUTES_TIMEDELTA))
-            ),
-            "to": int(datetime.timestamp(rounded_now)),
-            "interval": INTERVAL,
-        }
+    def symbols(self) -> List[str]:
+        """Return current BTCUSD* futures symbols (never stale-cached)."""
+        return list(self._symbols)
 
-    @cached_property
-    def symbols(self) -> str:
-        """Returns the symbols for the request to the API"""
-        return self._symbols
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            timeout = aiohttp.ClientTimeout(total=15)
+            self._session = aiohttp.ClientSession(
+                headers={"api_key": self.cfg.coinalyze_api_key},
+                timeout=timeout,
+            )
+        return self._session
 
-    async def set_symbols(self) -> None:
-        """Returns the symbols for the request to the API"""
-        symbols = []
-        if hasattr(self, "_symbols"):
-            symbols = self._symbols.split(",")
-        for market in await self.handle_coinalyze_url(
-            url=FUTURE_MARKETS_URL, include_params=False, symbols=True
-        ):
-            if (symbol := market.get("symbol", "").upper()).startswith("BTCUSD"):
-                symbols.append(symbol)
-        self._symbols = ",".join(list(set(symbols)))
+    async def close(self) -> None:
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
 
-    async def handle_liquidation_set(self, candle: Candle, symbols: list) -> None:
-        """Handle the liquidation set and check for liquidations
+    async def refresh_symbols(self) -> List[str]:
+        """Discover all BTCUSD* futures markets on Coinalyze."""
+        if not self.cfg.coinalyze_api_key:
+            logger.warning(
+                "COINALYZE_SECRET_API_KEY is empty — liquidation scans will return empty."
+            )
+            return list(self._symbols)
 
-        Args:
-            history (dict): history of the liquidation
+        try:
+            session = await self._get_session()
+            async with session.get(FUTURE_MARKETS_URL) as resp:
+                resp.raise_for_status()
+                data = await resp.json()
+            found = sorted(
+                {
+                    sym
+                    for market in data or []
+                    if (sym := str(market.get("symbol", "")).upper()).startswith(
+                        "BTCUSD"
+                    )
+                }
+            )
+            if found:
+                self._symbols = found
+                logger.info(
+                    f"Coinalyze BTC markets refreshed ({len(found)}): {', '.join(found)}"
+                )
+                self.notifier.clear_error("coinalyze_markets", "Coinalyze markets API")
+        except Exception as exc:
+            logger.error(f"Failed refreshing Coinalyze markets: {exc}")
+            self.notifier.heartbeat_error(
+                "coinalyze_markets", ["Error refreshing Coinalyze markets:", str(exc)]
+            )
+        return list(self._symbols)
+
+    async def set_symbols(self) -> List[str]:
+        """Backwards-compatible alias for refresh_symbols."""
+        return await self.refresh_symbols()
+
+    async def fetch_candle_liquidations(self, candle: Candle) -> List[dict]:
+        """Fetch per-market liquidation histories aligned to the exact closed candle bar."""
+        if not self._symbols or not self.cfg.coinalyze_api_key:
+            return []
+
+        bar_start_sec = candle.timestamp // 1000
+        bar_end_sec = bar_start_sec + max(1, int(self.cfg.n_minutes_timedelta)) * 60
+        chunks = [
+            self._symbols[i : i + SYMBOL_CHUNK_SIZE]
+            for i in range(0, len(self._symbols), SYMBOL_CHUNK_SIZE)
+        ]
+
+        histories: List[dict] = []
+        try:
+            session = await self._get_session()
+            for chunk in chunks:
+                params = {
+                    "symbols": ",".join(chunk),
+                    "from": bar_start_sec,
+                    "to": bar_end_sec,
+                    "interval": self.cfg.interval,
+                }
+                async with session.get(
+                    COINALYZE_LIQUIDATION_URL, params=params
+                ) as resp:
+                    resp.raise_for_status()
+                    payload = await resp.json()
+
+                for item in payload or []:
+                    for hist in item.get("history") or []:
+                        if int(hist.get("t", -1)) == bar_start_sec:
+                            histories.append(hist)
+
+            if histories:
+                logger.info(f"COINALYZE ({len(histories)} mkts): {histories}")
+            self.notifier.clear_error("coinalyze_liq", "Coinalyze liquidations API")
+        except Exception as exc:
+            logger.error(f"Error fetching Coinalyze liquidations: {exc}")
+            self.notifier.heartbeat_error(
+                "coinalyze_liq",
+                ["Error fetching liquidations from Coinalyze:", str(exc)],
+            )
+            return []
+
+        return histories
+
+    async def handle_liquidation_set(self, candle: Candle, histories: List[dict]) -> bool:
+        """Aggregate liquidation histories and append qualifying events (exact v1 rules).
+
+        Returns:
+            bool: True if at least one liquidation was added to liquidation_set.
         """
-
-        total_long, total_short = 0, 0
-        l_time = symbols[0].get("t") if len(symbols) else 0
+        total_long = 0.0
+        total_short = 0.0
+        bar_start_sec = candle.timestamp // 1000
+        l_time = int(histories[0].get("t", bar_start_sec)) if histories else bar_start_sec
         nr_of_liquidations = 0
-        for history in symbols:
-            long = history.get("l")
-            total_long += long
-            if long > 100:
+
+        for history in histories:
+            long_val = float(history.get("l") or 0.0)
+            total_long += long_val
+            if long_val > PER_MARKET_MIN_LIQ:
                 nr_of_liquidations += 1
-            short = history.get("s")
-            total_short += short
-            if short > 100:
+
+            short_val = float(history.get("s") or 0.0)
+            total_short += short_val
+            if short_val > PER_MARKET_MIN_LIQ:
                 nr_of_liquidations += 1
+
+        candle_dt = datetime.fromtimestamp(candle.timestamp / 1000)
+        on_liq_day = candle_dt.weekday() in self.cfg.liquidation_days
+        hhmm = candle_dt.strftime("%H%M")
 
         discord_liquidations: List[Liquidation] = []
+        added_to_set = False
+
         if (
-            total_long > MINIMAL_LIQUIDATION
-            and nr_of_liquidations >= MINIMAL_NR_OF_LIQUIDATIONS
+            total_long > self.cfg.minimal_liquidation
+            and nr_of_liquidations >= self.cfg.minimal_nr_of_liquidations
         ):
-            long_liquidation = Liquidation(
-                _id=str(
-                    "l-"
-                    + datetime.fromtimestamp(candle.timestamp / 1000).strftime("%H%M")
-                ),
+            long_liq = Liquidation(
+                _id=f"l-{hhmm}",
                 amount=total_long,
                 direction="long",
                 time=l_time,
                 nr_of_liquidations=nr_of_liquidations,
                 candle=candle,
-                on_liquidation_days=(
-                    datetime.fromtimestamp(candle.timestamp / 1000).weekday()
-                    in LIQUIDATION_DAYS
-                ),
+                on_liquidation_days=on_liq_day,
             )
-            if long_liquidation.on_liquidation_days:
-                self.liquidation_set.liquidations.insert(0, long_liquidation)
-            discord_liquidations.append(long_liquidation)
+            if long_liq.on_liquidation_days:
+                self.liquidation_set.liquidations.insert(0, long_liq)
+                added_to_set = True
+            discord_liquidations.append(long_liq)
+
         if (
-            total_short > MINIMAL_LIQUIDATION
-            and nr_of_liquidations >= MINIMAL_NR_OF_LIQUIDATIONS
+            total_short > self.cfg.minimal_liquidation
+            and nr_of_liquidations >= self.cfg.minimal_nr_of_liquidations
         ):
-            short_liquidation = Liquidation(
-                _id=str(
-                    "s-"
-                    + datetime.fromtimestamp(candle.timestamp / 1000).strftime("%H%M")
-                ),
+            short_liq = Liquidation(
+                _id=f"s-{hhmm}",
                 amount=total_short,
                 direction="short",
                 time=l_time,
                 nr_of_liquidations=nr_of_liquidations,
                 candle=candle,
-                on_liquidation_days=(
-                    datetime.fromtimestamp(candle.timestamp / 1000).weekday()
-                    in LIQUIDATION_DAYS
-                ),
+                on_liquidation_days=on_liq_day,
             )
-            if short_liquidation.on_liquidation_days:
-                self.liquidation_set.liquidations.insert(0, short_liquidation)
-            discord_liquidations.append(short_liquidation)
-        if USE_DISCORD and discord_liquidations:
-            self.exchange.discord_message_queue.append(
-                DiscordMessage(
-                    channel_id=DISCORD_CHANNEL_LIQUIDATIONS_ID,
-                    messages=[
-                        get_discord_table(liquidation.to_dict())
-                        for liquidation in discord_liquidations
-                    ],
-                )
+            if short_liq.on_liquidation_days:
+                self.liquidation_set.liquidations.insert(0, short_liq)
+                added_to_set = True
+            discord_liquidations.append(short_liq)
+
+        if discord_liquidations:
+            logger.info(
+                f"Detected {len(discord_liquidations)} liquidation event(s) on {hhmm} "
+                f"(LONG=${total_long:,.0f}, SHORT=${total_short:,.0f}, mkts={nr_of_liquidations})"
+            )
+            self.notifier.liquidation(
+                [
+                    get_discord_table(liq.to_discord_dict())
+                    for liq in discord_liquidations
+                ]
             )
 
-    async def handle_coinalyze_url(
-        self, url: str, include_params: bool = True, symbols: bool = False
-    ) -> List[dict]:
-        """Handle the url and check for liquidations
-
-        Args:
-            url (str): url to check for liquidations
-        """
-        try:
-            response = requests.get(
-                url,
-                headers={"api_key": COINALYZE_SECRET_API_KEY},
-                params=self.params if include_params else {},
-            )
-            response.raise_for_status()
-            response_json = response.json()
-            if response_json and not symbols:
-                logger.info(f"COINALYZE: {response_json}")
-        except Exception as e:
-            logger.error(str(e))
-            if USE_DISCORD:
-                self.exchange.discord_message_queue.append(
-                    DiscordMessage(
-                        channel_id=DISCORD_CHANNEL_HEARTBEAT_ID,
-                        messages=[
-                            "Error fetching liquidations from Coinalyze:",
-                            str(e),
-                        ],
-                    )
-                )
-            return []
-
-        if not len(response_json):
-            return []
-
-        if symbols:
-            return response_json
-
-        return [
-            symbol.get("history")[0]
-            for symbol in response_json
-            if symbol.get("history")
-        ]
+        return added_to_set

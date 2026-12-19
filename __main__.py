@@ -1,154 +1,181 @@
-from asyncio import run, sleep
-from copy import deepcopy
-from datetime import datetime
+"""Async entrypoint for t-Ray-dingbot with slot-based 5m scheduling and graceful shutdown."""
 
-from logger import logger
-from misc import Candle, DiscordMessage, Liquidation, LiquidationSet
-import threading
+from __future__ import annotations
+
+import asyncio
+import signal
+import time
+from datetime import datetime, timedelta
 from typing import List
+from zoneinfo import ZoneInfo
 
-from coinalyze_scanner import CoinalyzeScanner, COINALYZE_LIQUIDATION_URL
-from discord_client import USE_DISCORD, get_discord_table
-from exchange import Exchange, TICKER, LEVERAGE
+from coinalyze_scanner import CoinalyzeScanner
+from config import load_config
+from discord_client import DiscordNotifier, get_discord_table
+from exchange import Exchange
+from logger import logger
+from misc import Liquidation, LiquidationSet
 
+AMSTERDAM_TZ = ZoneInfo("Europe/Amsterdam")
 
-if USE_DISCORD:
-    from coinalyze_scanner import (
-        INTERVAL,
-        N_MINUTES_TIMEDELTA,
-        MINIMAL_LIQUIDATION,
-        MINIMAL_NR_OF_LIQUIDATIONS,
-        LIQUIDATION_DAYS,
-    )
-    from discord_client import post_to_discord, DISCORD_CHANNEL_HEARTBEAT_ID
-    from exchange import (
-        USE_FIXED_RISK,
-        FORBIDDEN_NR_OF_CANDLES_BEFORE_ENTRY,
-    )
-
-    DISCORD_SETTINGS = dict(
-        use_fixed_risk=USE_FIXED_RISK,
-        leverage=LEVERAGE,
-        n_minutes_timedelta=N_MINUTES_TIMEDELTA,
-        minimal_nr_of_liquidations=MINIMAL_NR_OF_LIQUIDATIONS,
-        minimal_liquidation=MINIMAL_LIQUIDATION,
-        interval=INTERVAL,
-        liquidation_days=LIQUIDATION_DAYS,
-        forbidden_nr_of_candles_before_entry=FORBIDDEN_NR_OF_CANDLES_BEFORE_ENTRY,
-    )
-
-    if USE_FIXED_RISK:
-        from exchange import FIXED_RISK_EX_FEES
-
-        DISCORD_SETTINGS["fixed_risk_ex_fees"] = FIXED_RISK_EX_FEES
-    else:
-        from exchange import POSITION_PERCENTAGE
-
-        DISCORD_SETTINGS["position_percentage"] = POSITION_PERCENTAGE
-
-
-LIQUIDATIONS: List[Liquidation] = []
-LIQUIDATION_SET: LiquidationSet = LiquidationSet(liquidations=LIQUIDATIONS)
+# 5m scheduling: run ONCE at +CANDLE_SETTLE_DELAY_SEC past each 5m close (default +10s),
+# with at most 2 backoff retries (+15s, +30s) if an API/network hiccup occurs.
+RETRY_OFFSETS_SEC = (0, 15, 30)
+POS_SNAPSHOT_FLAT_SEC = 300.0    # Every 5m when flat
+POS_SNAPSHOT_ACTIVE_SEC = 60.0   # Every 60s when positions/setups/chases are active
+POS_SIZE_REFRESH_SEC = 300.0     # Every 5m
 
 
 async def main() -> None:
-    # enable scanner
-    scanner = CoinalyzeScanner(datetime.now(), LIQUIDATION_SET)
-    await scanner.set_symbols()
+    cfg = load_config()
+    notifier = DiscordNotifier(cfg)
+    liquidations: List[Liquidation] = []
+    liquidation_set = LiquidationSet(liquidations=liquidations)
+    scanner = CoinalyzeScanner(cfg, liquidation_set, notifier)
+    exchange = Exchange(cfg, liquidation_set, notifier)
 
-    # enable exchange
-    exchange = Exchange(LIQUIDATION_SET, scanner)
-    scanner.exchange = exchange
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
 
-    for direction in ["long", "short"]:
-        await exchange.set_leverage(
-            symbol=TICKER,
-            leverage=LEVERAGE,
-            direction=direction,
+    logger.info("Starting / Restarting t-Ray-dingbot...")
+    logger.info(f"Configuration: {cfg.summary_dict()}")
+    if cfg.dry_run:
+        logger.warning(
+            "DRY_RUN=true — paper trading against live BloFin + Coinalyze feeds (no real orders)."
         )
 
-    # start the bot
-    info = "Starting / Restarting the bot"
-    logger.info(info + "...")
-    logger.info(
-        "BTC markets that will be scanned: %s", ", ".join(scanner.symbols.split(","))
-    )
-    if USE_DISCORD:
-        DISCORD_SETTINGS["symbols"] = scanner.symbols.split(",")
-        exchange.discord_message_queue.append(
-            DiscordMessage(
-                channel_id=DISCORD_CHANNEL_HEARTBEAT_ID,
-                messages=[
-                    f"{info} with settings:\n{get_discord_table(DISCORD_SETTINGS)}"
-                ],
+    try:
+        await scanner.refresh_symbols()
+        await exchange.initialize()
+        primed_candle = await exchange.prime_last_closed_candle()
+
+        startup_info = cfg.summary_dict()
+        startup_info["Coinalyze Markets"] = len(scanner.symbols)
+        startup_info["Initial Position Size"] = f"{exchange.position_size:g} contract(s) base"
+        startup_info["Restored Liquidations"] = len(liquidation_set.liquidations)
+        startup_info["Restored Setups"] = len(exchange.positions_to_open)
+        logger.info(
+            "BTC markets scanned (%d): %s",
+            len(scanner.symbols),
+            ", ".join(scanner.symbols),
+        )
+        notifier.heartbeat(
+            [f"Starting / Restarting t-Ray-dingbot:\n{get_discord_table(startup_info)}"]
+        )
+        notifier.flush_async()
+
+        current_slot = int(time.time()) // 300
+        slot_done = primed_candle is not None
+        slot_attempts = 0
+        next_attempt_ts = current_slot * 300 + cfg.candle_settle_delay_sec
+
+        last_pos_check = 0.0
+        last_size_refresh = loop.time()
+        last_heartbeat_hour = -1
+
+        while not stop_event.is_set():
+            now_epoch = time.time()
+            now_ams = datetime.now(AMSTERDAM_TZ)
+            now_mono = loop.time()
+
+            # 1. Once-per-5m-slot scheduling at +10s with max 2 backoff retries
+            slot = int(now_epoch) // 300
+            if slot != current_slot:
+                current_slot = slot
+                slot_done = False
+                slot_attempts = 0
+                next_attempt_ts = slot * 300 + cfg.candle_settle_delay_sec
+
+            if not slot_done and now_epoch >= next_attempt_ts:
+                slot_attempts += 1
+                last_candle = await exchange.fetch_latest_closed_candle()
+                if last_candle is not None:
+                    slot_done = True
+                    # Exact close timestamp of the evaluated 5m candle (immune to retry delays)
+                    eval_now = datetime.fromtimestamp(
+                        last_candle.timestamp / 1000
+                    ) + timedelta(minutes=5)
+
+                    # Evaluate waiting setups & pending liquidations (spawns non-blocking entry tasks)
+                    await exchange.run_loop(last_candle, eval_now)
+
+                    # Scan fresh Coinalyze liquidations for the same closed 5m bar
+                    histories = await scanner.fetch_candle_liquidations(last_candle)
+                    added = await scanner.handle_liquidation_set(last_candle, histories)
+                    if added:
+                        exchange._save_state()
+
+                    if liquidation_set.liquidations:
+                        logger.info(
+                            f"Pending liquidations ({len(liquidation_set.liquidations)}): "
+                            f"{[liq._id for liq in liquidation_set.liquidations]}"
+                        )
+                elif slot_attempts < len(RETRY_OFFSETS_SEC):
+                    delay = RETRY_OFFSETS_SEC[slot_attempts]
+                    next_attempt_ts = now_epoch + delay
+                    logger.info(
+                        f"5m bar not ready/failed (attempt {slot_attempts}/{len(RETRY_OFFSETS_SEC)}) "
+                        f"— retrying in {delay}s"
+                    )
+                else:
+                    slot_done = True
+                    logger.warning(
+                        f"Skipping remaining retries for 5m slot {slot} until next 5m close."
+                    )
+
+            # 2. Position snapshot sync: every 5m when flat, every 60s when active
+            pos_interval = (
+                POS_SNAPSHOT_ACTIVE_SEC
+                if exchange.has_active_work
+                else POS_SNAPSHOT_FLAT_SEC
             )
-        )
+            if now_mono - last_pos_check >= pos_interval:
+                last_pos_check = now_mono
+                await exchange.get_open_positions()
 
-    while True:
-        now = datetime.now()
+            # 3. Position size refresh: every 5m (keeps last good size on transient errors)
+            if now_mono - last_size_refresh >= POS_SIZE_REFRESH_SEC:
+                last_size_refresh = now_mono
+                await exchange.set_position_sizes()
 
-        if now.minute % 5 == 0 and now.second == 0:
-
-            # update scanner time
-            scanner.now = now
-            last_candle: Candle | None = await exchange.get_last_candle()
-            if last_candle:
-
-                # run strategy for the exchange on LIQUIDATIONS list
-                await exchange.run_loop(last_candle)
-
-                # check for fresh liquidations and add to LIQUIDATIONS list
-                await scanner.handle_liquidation_set(
-                    last_candle,
-                    await scanner.handle_coinalyze_url(COINALYZE_LIQUIDATION_URL),
+            # 4. 12h Heartbeat (08:01 & 20:01 Europe/Amsterdam) + Coinalyze market refresh
+            if (
+                now_ams.hour in (8, 20)
+                and now_ams.minute == 1
+                and now_ams.hour != last_heartbeat_hour
+            ):
+                last_heartbeat_hour = now_ams.hour
+                await scanner.refresh_symbols()
+                heartbeat_status = {
+                    "Status": "Healthy",
+                    "Mode": "Dry Run (Paper)" if cfg.dry_run else "Live",
+                    "Coinalyze Markets": len(scanner.symbols),
+                    "Pending Liquidations": len(liquidation_set.liquidations),
+                    "Waiting Setups": len(exchange.positions_to_open),
+                    "Active Chases": exchange.active_entry_count,
+                    "Position Size Base": f"{exchange.position_size:g} contract(s)",
+                }
+                notifier.heartbeat(
+                    [f"12h Heartbeat:\n{get_discord_table(heartbeat_status)}"]
                 )
 
-                # log liquidations if any
-                if LIQUIDATIONS:
-                    logger.info(f"{LIQUIDATIONS=}")
+            # 5. Flush Discord queue (respects rate limit, lock & outage circuit breaker)
+            notifier.flush_async()
 
-            await sleep(0.99)
-
-        if now.minute % 5 == 3 and now.second == 0:
-
-            # fetch open positions and orders from the exchange
-            await exchange.get_open_positions()
-
-            await sleep(0.99)
-
-        if now.minute % 5 == 4 and now.second == 0:
-
-            # recalculate position sizes based on current balance
-            await exchange.set_position_sizes()
-
-            await sleep(0.99)
-
-        if USE_DISCORD and (now.hour % 12 == 8 and now.minute == 1 and now.second == 0):
-
-            # send heartbeat message to discord
-            exchange.discord_message_queue.append(
-                DiscordMessage(channel_id=DISCORD_CHANNEL_HEARTBEAT_ID, messages=["."])
-            )
-
-            # update symbols in scanner
-            await scanner.set_symbols()
-
-            await sleep(0.99)
-
-        if USE_DISCORD and exchange.discord_message_queue:
-
-            # post messages to discord from the queue
-            message_queue = deepcopy(exchange.discord_message_queue)
-            exchange.discord_message_queue.clear()
-            threading.Thread(
-                target=post_to_discord,
-                kwargs=dict(message_queue=message_queue),
-            ).start()
-
-            await sleep(0.99)
-
-        await sleep(0.01)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        logger.info("Shutting down t-Ray-dingbot cleanly...")
+        await scanner.close()
+        await exchange.close()
 
 
 if __name__ == "__main__":
-    run(main())
+    asyncio.run(main())

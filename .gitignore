@@ -24,6 +24,9 @@ venv/
 # logging
 logs/
 
+# persisted state
+state/
+
 # scanners
 .sonar_lock
 report-task.txt
