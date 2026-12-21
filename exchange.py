@@ -758,7 +758,7 @@ class Exchange:
         liq_dt = datetime.fromtimestamp(liquidation.candle.timestamp / 1000)
         if liq_dt.weekday() not in self.cfg.value_sweep_days:
             return None
-        if liquidation.amount < self.cfg.value_sweep_min_liquidation:
+        if liquidation.amount < self.cfg.value_sweep_min_liquidation_amount:
             return None
 
         direction = liquidation.direction

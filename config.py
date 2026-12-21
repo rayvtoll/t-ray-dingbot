@@ -73,7 +73,7 @@ class BotConfig:
     # Value Sweep strategy (7D 90% FRVP sweep + weekly slope + fixed SL + va_width TP)
     enable_value_sweep: bool = True
     value_sweep_days: frozenset[int] = frozenset({0, 1, 2, 3, 4, 5, 6})
-    value_sweep_min_liquidation: float = 2000.0
+    value_sweep_min_liquidation_amount: float = 10000.0
     value_sweep_sl_pct: float = 1.0
     value_sweep_tp_mode: str = "va_width"  # "va_width" | "fixed"
     value_sweep_tp_fixed_pct: float = 3.0
@@ -142,7 +142,7 @@ class BotConfig:
             )
             summary["Value Sweep"] = (
                 f"ON (SL={self.value_sweep_sl_pct:g}%, TP={tp_desc}, "
-                f"minLiq=${self.value_sweep_min_liquidation:,.0f}, weight={self.value_sweep_weight:g})"
+                f"minLiq=${self.value_sweep_min_liquidation_amount:,.0f}, weight={self.value_sweep_weight:g})"
             )
         else:
             summary["Value Sweep"] = "OFF"
@@ -172,6 +172,11 @@ def load_config() -> BotConfig:
         raise ValueError(
             f"Invalid VALUE_SWEEP_TP_MODE={value_sweep_tp_mode!r}; expected 'va_width' or 'fixed'."
         )
+
+    vs_min_liq_raw = config("VALUE_SWEEP_MIN_LIQUIDATION_AMOUNT", default=None)
+    if vs_min_liq_raw is None:
+        vs_min_liq_raw = config("VALUE_SWEEP_MIN_LIQ", default="10000.0")
+    value_sweep_min_liquidation_amount = float(vs_min_liq_raw)
 
     return BotConfig(
         dry_run=config("DRY_RUN", cast=bool, default=False),
@@ -255,7 +260,7 @@ def load_config() -> BotConfig:
         value_sweep_days=frozenset(
             config("VALUE_SWEEP_DAYS", cast=Csv(int), default="0,1,2,3,4,5,6")
         ),
-        value_sweep_min_liquidation=config("VALUE_SWEEP_MIN_LIQ", cast=float, default=2000.0),
+        value_sweep_min_liquidation_amount=value_sweep_min_liquidation_amount,
         value_sweep_sl_pct=config("VALUE_SWEEP_SL_PCT", cast=float, default=1.0),
         value_sweep_tp_mode=value_sweep_tp_mode,
         value_sweep_tp_fixed_pct=config("VALUE_SWEEP_TP_FIXED_PCT", cast=float, default=3.0),

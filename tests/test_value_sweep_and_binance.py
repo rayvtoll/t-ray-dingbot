@@ -68,7 +68,7 @@ def _make_config(state_dir: Path, **overrides) -> BotConfig:
         max_exchange_basis_pct=0.35,
         enable_value_sweep=True,
         value_sweep_days=frozenset({0, 1, 2, 3, 4, 5, 6}),
-        value_sweep_min_liquidation=2000.0,
+        value_sweep_min_liquidation_amount=10000.0,
         value_sweep_sl_pct=1.0,
         value_sweep_tp_mode="va_width",
         value_sweep_tp_fixed_pct=3.0,
@@ -257,7 +257,7 @@ class BinanceFeedAndValueSweepTests(unittest.IsolatedAsyncioTestCase):
 
         liq_candle = Candle(liq_ts_ms, liq_low + 50.0, liq_high, liq_low, liq_low + 100.0, 50.0)
         conf_candle = Candle(conf_ts_ms, liq_high - 20.0, liq_high + 150.0, liq_high - 40.0, liq_high + 120.0, 50.0)
-        liq = Liquidation("l-1000", 5000.0, LONG, liq_ts_ms // 1000, 2, liq_candle, on_liquidation_days=True)
+        liq = Liquidation("l-1000", 12000.0, LONG, liq_ts_ms // 1000, 2, liq_candle, on_liquidation_days=True)
         liq_set.liquidations.append(liq)
 
         rev_df = pd.DataFrame(
@@ -287,12 +287,26 @@ class BinanceFeedAndValueSweepTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(pos.cancel_above)
         self.assertIsNotNone(pos.short_below)
 
-        # Weekend scanner keeps liquidation when Value Sweep is enabled
+        # Sub-threshold liquidation (< $10,000) must NOT arm Value Sweep (only Reversed arms)
+        ex.positions_to_open.clear()
+        small_liq = Liquidation("l-1001", 5000.0, LONG, liq_ts_ms // 1000, 2, liq_candle, on_liquidation_days=True)
+        liq_set.liquidations.append(small_liq)
+        with patch.object(ex, "get_algorithm_input_file", AsyncMock(return_value=rev_df)):
+            await ex.handle_liquidation(small_liq, conf_candle, eval_now)
+        self.assertEqual(len(ex.positions_to_open), 1)
+        small_pos = ex.positions_to_open[0]
+        self.assertIsNone(small_pos.long_above)
+        self.assertIsNotNone(small_pos.short_below)
+        self.assertEqual(small_pos.short_strategy, "reversed")
+
+        # Weekend scanner skips < $10,000 and keeps >= $10,000 when Value Sweep is enabled
         scanner = CoinalyzeScanner(cfg, liq_set, notifier)
         sat_ts = int(datetime(2026, 12, 19, 12, 0).timestamp() * 1000)  # Saturday
         sat_candle = Candle(sat_ts, 100, 101, 99, 100, 10)
-        added = await scanner.handle_liquidation_set(sat_candle, [{"t": sat_ts // 1000, "l": 3500, "s": 0}])
-        self.assertTrue(added)
+        added_small = await scanner.handle_liquidation_set(sat_candle, [{"t": sat_ts // 1000, "l": 3500, "s": 0}])
+        self.assertFalse(added_small)
+        added_big = await scanner.handle_liquidation_set(sat_candle, [{"t": sat_ts // 1000, "l": 12000, "s": 0}])
+        self.assertTrue(added_big)
         self.assertFalse(liq_set.liquidations[0].on_liquidation_days)
 
     async def test_legacy_bot_state_json_backwards_compatible(self):
