@@ -64,6 +64,29 @@ class BotConfig:
     discord_channel_trades_id: int = 0
     discord_channel_waiting_id: int = 0
 
+    # Signal candle feed (Binance USDT-M public klines -> BloFin execution)
+    candle_data_source: str = "binance"  # "binance" | "blofin"
+    candle_fallback_to_blofin: bool = True
+    candle_warmup_bars: int = 3000
+    max_exchange_basis_pct: float = 0.35
+
+    # Value Sweep strategy (7D 90% FRVP sweep + weekly slope + fixed SL + va_width TP)
+    enable_value_sweep: bool = True
+    value_sweep_days: frozenset[int] = frozenset({0, 1, 2, 3, 4, 5, 6})
+    value_sweep_min_liquidation: float = 2000.0
+    value_sweep_sl_pct: float = 1.0
+    value_sweep_tp_mode: str = "va_width"  # "va_width" | "fixed"
+    value_sweep_tp_fixed_pct: float = 3.0
+    value_sweep_tp_va_mult: float = 0.75
+    value_sweep_tp_min_pct: float = 2.0
+    value_sweep_tp_max_pct: float = 7.0
+    value_sweep_va_days: int = 7
+    value_sweep_va_pct: float = 0.90
+    value_sweep_slope_days: int = 3
+    value_sweep_weight: float = 1.0
+    value_sweep_max_wait_hours: int = 12
+    value_sweep_no_overlap: bool = True
+
     def summary_dict(self) -> dict:
         active_days = [
             DAY_NAMES[d] for d in sorted(self.liquidation_days) if 0 <= d <= 6
@@ -105,6 +128,24 @@ class BotConfig:
             else "None"
         )
         summary["Candle Settle Delay"] = f"+{self.candle_settle_delay_sec}s"
+        summary["Candle Source"] = (
+            f"{self.candle_data_source.upper()}"
+            + (" (fallback: BloFin)" if self.candle_data_source == "binance" and self.candle_fallback_to_blofin else "")
+        )
+        summary["Max Basis Guard"] = f"{self.max_exchange_basis_pct:g}%"
+        if self.enable_value_sweep:
+            tp_desc = (
+                f"{self.value_sweep_tp_va_mult:g}x {self.value_sweep_va_days}D VA "
+                f"({self.value_sweep_tp_min_pct:g}-{self.value_sweep_tp_max_pct:g}%)"
+                if self.value_sweep_tp_mode == "va_width"
+                else f"{self.value_sweep_tp_fixed_pct:g}% fixed"
+            )
+            summary["Value Sweep"] = (
+                f"ON (SL={self.value_sweep_sl_pct:g}%, TP={tp_desc}, "
+                f"minLiq=${self.value_sweep_min_liquidation:,.0f}, weight={self.value_sweep_weight:g})"
+            )
+        else:
+            summary["Value Sweep"] = "OFF"
         return summary
 
 
@@ -116,6 +157,20 @@ def load_config() -> BotConfig:
     if entry_order_type not in ("limit_chase", "market"):
         raise ValueError(
             f"Invalid ENTRY_ORDER_TYPE={entry_order_type!r}; expected 'limit_chase' or 'market'."
+        )
+    candle_data_source = str(
+        config("CANDLE_DATA_SOURCE", default="binance")
+    ).strip().lower()
+    if candle_data_source not in ("binance", "blofin"):
+        raise ValueError(
+            f"Invalid CANDLE_DATA_SOURCE={candle_data_source!r}; expected 'binance' or 'blofin'."
+        )
+    value_sweep_tp_mode = str(
+        config("VALUE_SWEEP_TP_MODE", default="va_width")
+    ).strip().lower()
+    if value_sweep_tp_mode not in ("va_width", "fixed"):
+        raise ValueError(
+            f"Invalid VALUE_SWEEP_TP_MODE={value_sweep_tp_mode!r}; expected 'va_width' or 'fixed'."
         )
 
     return BotConfig(
@@ -192,4 +247,25 @@ def load_config() -> BotConfig:
             if use_discord
             else 0
         ),
+        candle_data_source=candle_data_source,
+        candle_fallback_to_blofin=config("CANDLE_FALLBACK_TO_BLOFIN", cast=bool, default=True),
+        candle_warmup_bars=config("CANDLE_WARMUP_BARS", cast=int, default=3000),
+        max_exchange_basis_pct=config("MAX_EXCHANGE_BASIS_PCT", cast=float, default=0.35),
+        enable_value_sweep=config("ENABLE_VALUE_SWEEP", cast=bool, default=True),
+        value_sweep_days=frozenset(
+            config("VALUE_SWEEP_DAYS", cast=Csv(int), default="0,1,2,3,4,5,6")
+        ),
+        value_sweep_min_liquidation=config("VALUE_SWEEP_MIN_LIQ", cast=float, default=2000.0),
+        value_sweep_sl_pct=config("VALUE_SWEEP_SL_PCT", cast=float, default=1.0),
+        value_sweep_tp_mode=value_sweep_tp_mode,
+        value_sweep_tp_fixed_pct=config("VALUE_SWEEP_TP_FIXED_PCT", cast=float, default=3.0),
+        value_sweep_tp_va_mult=config("VALUE_SWEEP_TP_VA_MULT", cast=float, default=0.75),
+        value_sweep_tp_min_pct=config("VALUE_SWEEP_TP_MIN_PCT", cast=float, default=2.0),
+        value_sweep_tp_max_pct=config("VALUE_SWEEP_TP_MAX_PCT", cast=float, default=7.0),
+        value_sweep_va_days=config("VALUE_SWEEP_VA_DAYS", cast=int, default=7),
+        value_sweep_va_pct=config("VALUE_SWEEP_VA_PCT", cast=float, default=0.90),
+        value_sweep_slope_days=config("VALUE_SWEEP_SLOPE_DAYS", cast=int, default=3),
+        value_sweep_weight=config("VALUE_SWEEP_WEIGHT", cast=float, default=1.0),
+        value_sweep_max_wait_hours=config("VALUE_SWEEP_MAX_WAIT_HOURS", cast=int, default=12),
+        value_sweep_no_overlap=config("VALUE_SWEEP_NO_OVERLAP", cast=bool, default=True),
     )

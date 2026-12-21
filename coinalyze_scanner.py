@@ -161,6 +161,10 @@ class CoinalyzeScanner:
 
         candle_dt = datetime.fromtimestamp(candle.timestamp / 1000)
         on_liq_day = candle_dt.weekday() in self.cfg.liquidation_days
+        on_vs_day = self.cfg.enable_value_sweep and (
+            candle_dt.weekday() in self.cfg.value_sweep_days
+        )
+        should_track = on_liq_day or on_vs_day
         hhmm = candle_dt.strftime("%H%M")
 
         discord_liquidations: List[Liquidation] = []
@@ -179,7 +183,7 @@ class CoinalyzeScanner:
                 candle=candle,
                 on_liquidation_days=on_liq_day,
             )
-            if long_liq.on_liquidation_days:
+            if should_track:
                 self.liquidation_set.liquidations.insert(0, long_liq)
                 added_to_set = True
             discord_liquidations.append(long_liq)
@@ -197,7 +201,7 @@ class CoinalyzeScanner:
                 candle=candle,
                 on_liquidation_days=on_liq_day,
             )
-            if short_liq.on_liquidation_days:
+            if should_track:
                 self.liquidation_set.liquidations.insert(0, short_liq)
                 added_to_set = True
             discord_liquidations.append(short_liq)

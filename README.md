@@ -1,6 +1,12 @@
 # t-Ray-dingbot
 
-Fully automatic trading bot for (BloFin) Futures using liquidations from Coinalyze to counter trade as a strategy. The bot currently uses 1 strategy. 
+Fully automatic trading bot for (BloFin) Futures using liquidations from Coinalyze, **Binance USDT-M public 5m signal candles** (+10s settle delay + basis guard), and **two complementary strategies**:
+
+1. **`reversed`** *(unchanged)* — breakout setups using weekly `algorithm_input/algorithm_input-BTCUSDT-*-reversed-lvl2.csv`.
+2. **`value_sweep`** — zero-lookahead 7D 90% FRVP sweep + 3-day weekly slope reversals (`SL = 1.0%`, `TP = 0.75 × 7D VA width` clamped `2%–7%`, toggleable to `fixed` `3.0%`). No weekly CSV required.
+
+See `.env.example` for all `CANDLE_*` and `VALUE_SWEEP_*` configuration options.
+
 For BloFin discount you can use my referral link if you like: TdkPZp
 
 ## To get started

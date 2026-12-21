@@ -143,6 +143,9 @@ class PositionToOpen:
     short_weight: float | None
     cancel_above: float | None
     cancel_below: float | None
+    long_strategy: str = "reversed"
+    short_strategy: str = "reversed"
+    created_at_ts: int = 0
 
     def to_discord_dict(self) -> dict[str, Any]:
         """Return a clean, human-readable dictionary for Discord YAML output."""
@@ -152,6 +155,7 @@ class PositionToOpen:
         }
         if self.long_above is not None:
             message_dict["Long Trigger"] = {
+                "Strategy": self.long_strategy.replace("_", " ").upper(),
                 "Above": f"$ {self.long_above:,}",
                 "Take Profit": f"{self.long_tp}%",
                 "Stop Loss": f"{self.long_sl}%",
@@ -159,6 +163,7 @@ class PositionToOpen:
             }
         if self.short_below is not None:
             message_dict["Short Trigger"] = {
+                "Strategy": self.short_strategy.replace("_", " ").upper(),
                 "Below": f"$ {self.short_below:,}",
                 "Take Profit": f"{self.short_tp}%",
                 "Stop Loss": f"{self.short_sl}%",
@@ -189,6 +194,9 @@ class PositionToOpen:
             "short_weight": self.short_weight,
             "cancel_above": self.cancel_above,
             "cancel_below": self.cancel_below,
+            "long_strategy": self.long_strategy,
+            "short_strategy": self.short_strategy,
+            "created_at_ts": self.created_at_ts,
         }
 
     @classmethod
@@ -207,6 +215,9 @@ class PositionToOpen:
             short_weight=data.get("short_weight"),
             cancel_above=data.get("cancel_above"),
             cancel_below=data.get("cancel_below"),
+            long_strategy=str(data.get("long_strategy", "reversed")),
+            short_strategy=str(data.get("short_strategy", "reversed")),
+            created_at_ts=int(data.get("created_at_ts", 0)),
         )
 
 
@@ -226,10 +237,13 @@ class EntryExecutionResult:
     execution_label: str
     dry_run: bool = False
     success: bool = True
+    strategy_name: str = "reversed"
+    basis_bps: Optional[float] = None
 
     def to_discord_dict(self, precision: int = 1) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "Setup ID": self.setup_id,
+            "Strategy": self.strategy_name.replace("_", " ").upper(),
             "Direction": self.direction.upper(),
             "Size": f"{self.filled_amount:g} contract(s)",
             "Entry Price": f"$ {round(self.avg_price, precision):,}",
@@ -237,6 +251,8 @@ class EntryExecutionResult:
             "Take Profit": f"$ {round(self.takeprofit_price, precision):,}",
             "Execution": f"{self.execution_label} ({self.duration_sec:.1f}s)",
         }
+        if self.basis_bps is not None:
+            payload["Basis (BloFin vs Signal)"] = f"{self.basis_bps:+.1f} bps"
         if self.maker_amount > 0 and self.taker_amount > 0:
             payload["Fill Split"] = (
                 f"{self.maker_amount:g} maker / {self.taker_amount:g} taker"

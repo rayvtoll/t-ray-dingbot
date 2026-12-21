@@ -16,6 +16,7 @@ import pandas as pd
 
 from config import BotConfig
 from discord_client import DiscordNotifier, get_discord_table
+from indicators import compute_weekly_frvp_snapshot
 from logger import logger
 from misc import (
     Candle,
@@ -58,6 +59,7 @@ class Exchange:
         liquidation_set: LiquidationSet,
         notifier: DiscordNotifier,
         exchange_client: Optional[ccxt.Exchange] = None,
+        data_exchange_client: Optional[ccxt.Exchange] = None,
     ) -> None:
         self.cfg = cfg
         self.liquidation_set = liquidation_set
@@ -78,10 +80,25 @@ class Exchange:
                 )
             self.exchange = exchange_cls(config=ccxt_conf)
 
+        if data_exchange_client is not None:
+            self.data_exchange = data_exchange_client
+        elif exchange_client is not None:
+            # Preserve unit-test mock isolation when only exchange_client is passed
+            self.data_exchange = exchange_client
+        elif cfg.candle_data_source == "binance":
+            self.data_exchange = ccxt.binance(
+                {"enableRateLimit": True, "options": {"defaultType": "swap"}}
+            )
+        else:
+            self.data_exchange = self.exchange
+
         self.contract_size: float = 0.001
         self.min_contracts: float = 0.1
         self.amount_step: float = 0.1
 
+        self.candles_df: pd.DataFrame = pd.DataFrame(
+            columns=["open", "high", "low", "close", "volume"]
+        )
         self.positions_to_open: List[PositionToOpen] = []
         self.positions: List[dict] = []
         self.market_sl_orders: List[dict] = []
@@ -89,8 +106,10 @@ class Exchange:
 
         self._position_size: Optional[float] = None
         self._active_entry_tasks: set[asyncio.Task] = set()
+        self._active_entry_directions: Dict[str, str] = {}
         self._last_pos_snapshot: str = ""
         self.last_evaluated_5m_ms: int = 0
+        self._last_signal_close: Optional[float] = None
 
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
         self.state_file: Path = self.cfg.state_dir / "bot_state.json"
@@ -148,19 +167,21 @@ class Exchange:
 
         self._load_state()
         await self.set_position_sizes()
+        if self.cfg.enable_value_sweep:
+            await self.warmup_candles(self.cfg.candle_warmup_bars)
 
     async def prime_last_closed_candle(self) -> Optional[Candle]:
         """Record the newest already-closed 5m candle on startup so mid-bar restarts don't double-run."""
-        candle = await self.fetch_latest_closed_candle()
+        candle = await self.fetch_latest_closed_candle(strict_expected=False)
         if candle is not None:
             logger.info(
-                f"Primed last closed 5m candle: {candle.dt_utc.strftime('%Y-%m-%d %H:%M')} UTC "
-                f"(close=$ {candle.close:,.1f})"
+                f"Primed last closed 5m candle ({self._candle_source_label()}): "
+                f"{candle.dt_utc.strftime('%Y-%m-%d %H:%M')} UTC (close=$ {candle.close:,.1f})"
             )
         return candle
 
     async def close(self) -> None:
-        """Wait briefly for in-flight entry tasks, persist state, and close CCXT session."""
+        """Wait briefly for in-flight entry tasks, persist state, and close CCXT session(s)."""
         if self._active_entry_tasks:
             logger.info(
                 f"Waiting up to 5s for {len(self._active_entry_tasks)} active entry task(s)..."
@@ -174,6 +195,8 @@ class Exchange:
                 await asyncio.gather(*pending, return_exceptions=True)
 
         self._save_state()
+        if self.data_exchange is not self.exchange:
+            await self.data_exchange.close()
         await self.exchange.close()
 
     def _save_state(self) -> None:
@@ -277,48 +300,178 @@ class Exchange:
         except Exception as exc:
             logger.warning(f"Error setting leverage ({direction}): {exc}")
 
-    async def fetch_latest_closed_candle(self) -> Optional[Candle]:
-        """Fetch recent 5m candles and return the newest closed bar not yet evaluated."""
+    def _candle_source_label(self) -> str:
+        return "BINANCE" if (self.data_exchange is not self.exchange and self.cfg.candle_data_source == "binance") else self.cfg.exchange_name.upper()
+
+    async def _fetch_warmup_from_client(
+        self, client: ccxt.Exchange, target_bars: int, page_limit: int
+    ) -> List[list]:
+        current_open_ms = self._current_5m_open_ms()
+        since_ms = current_open_ms - (target_bars + 20) * 300_000
+        rows: Dict[int, list] = {}
+        cursor = since_ms
+        max_pages = max(10, (target_bars // page_limit) + 5)
+
+        for _ in range(max_pages):
+            batch = await client.fetch_ohlcv(
+                symbol=self.cfg.ticker,
+                timeframe="5m",
+                since=cursor,
+                limit=page_limit,
+            )
+            if not batch:
+                break
+            for item in batch:
+                ts_ms = int(item[0])
+                if ts_ms < current_open_ms:
+                    rows[ts_ms] = item
+            last_ts = int(batch[-1][0])
+            if last_ts >= current_open_ms - 300_000 or last_ts <= cursor:
+                break
+            cursor = last_ts + 300_000
+
+        return [rows[k] for k in sorted(rows.keys())[-target_bars:]]
+
+    async def warmup_candles(self, target_bars: Optional[int] = None) -> int:
+        """Paginate closed 5m candles from Binance (fallback BloFin) to warm up 7D FRVP + slope."""
+        bars = int(target_bars or self.cfg.candle_warmup_bars)
+        use_binance = self.data_exchange is not self.exchange and self.cfg.candle_data_source == "binance"
+        ordered: List[list] = []
+        used_source = self._candle_source_label()
+
         try:
-            batch = await self.exchange.fetch_ohlcv(
+            ordered = await self._fetch_warmup_from_client(
+                self.data_exchange, bars, 1000 if use_binance else 300
+            )
+            if not ordered:
+                raise RuntimeError(f"Empty OHLCV warmup from {used_source}")
+        except Exception as exc:
+            logger.error(f"OHLCV warmup failed on {used_source}: {exc}")
+            if use_binance and self.cfg.candle_fallback_to_blofin:
+                logger.warning("Falling back to BloFin 5m OHLCV for warmup...")
+                try:
+                    ordered = await self._fetch_warmup_from_client(self.exchange, bars, 300)
+                    used_source = self.cfg.exchange_name.upper()
+                except Exception as fb_exc:
+                    logger.error(f"BloFin fallback warmup also failed: {fb_exc}")
+                    return len(self.candles_df)
+            else:
+                return len(self.candles_df)
+
+        if not ordered:
+            return len(self.candles_df)
+
+        idx = pd.to_datetime([r[0] for r in ordered], unit="ms", utc=True)
+        self.candles_df = pd.DataFrame(
+            {
+                "open": [float(r[1]) for r in ordered],
+                "high": [float(r[2]) for r in ordered],
+                "low": [float(r[3]) for r in ordered],
+                "close": [float(r[4]) for r in ordered],
+                "volume": [float(r[5]) for r in ordered],
+            },
+            index=idx,
+        )
+        self._last_signal_close = float(self.candles_df["close"].iloc[-1])
+        logger.info(
+            f"Warmup complete ({used_source}): {len(self.candles_df):,} closed 5m candles "
+            f"({self.candles_df.index[0].strftime('%Y-%m-%d %H:%M')} -> "
+            f"{self.candles_df.index[-1].strftime('%Y-%m-%d %H:%M')} UTC)"
+        )
+        return len(self.candles_df)
+
+    def _append_closed_rows(self, closed: List[list]) -> None:
+        if not closed:
+            return
+        for r in closed:
+            ts_utc = pd.Timestamp(int(r[0]), unit="ms", tz="UTC")
+            self.candles_df.loc[ts_utc] = [
+                float(r[1]),
+                float(r[2]),
+                float(r[3]),
+                float(r[4]),
+                float(r[5]),
+            ]
+        self.candles_df = self.candles_df.sort_index().iloc[-self.cfg.candle_warmup_bars :]
+
+    async def fetch_latest_closed_candle(self, strict_expected: bool = True) -> Optional[Candle]:
+        """Fetch recent closed 5m candles from Binance (fallback BloFin) with strict bar timing."""
+        use_binance = self.data_exchange is not self.exchange and self.cfg.candle_data_source == "binance"
+        used_source = self._candle_source_label()
+        batch = None
+
+        try:
+            batch = await self.data_exchange.fetch_ohlcv(
                 symbol=self.cfg.ticker,
                 timeframe="5m",
                 limit=4,
             )
-            if not batch:
-                return None
-
-            current_open_ms = self._current_5m_open_ms()
-            closed = [r for r in batch if int(r[0]) < current_open_ms]
-            if not closed:
-                return None
-
-            newest_row = max(closed, key=lambda r: int(r[0]))
-            newest_ts = int(newest_row[0])
-            if newest_ts <= self.last_evaluated_5m_ms:
-                return None
-
-            candle = Candle(
-                timestamp=newest_ts,
-                open=float(newest_row[1]),
-                high=float(newest_row[2]),
-                low=float(newest_row[3]),
-                close=float(newest_row[4]),
-                volume=float(newest_row[5]),
-            )
-            self.last_evaluated_5m_ms = newest_ts
-            self.notifier.clear_error("blofin_ohlcv", "BloFin 5m OHLCV feed")
-            logger.info(
-                f"Closed 5m candle {candle.dt_utc.strftime('%H:%M')} UTC | "
-                f"O={candle.open:.1f} H={candle.high:.1f} L={candle.low:.1f} C={candle.close:.1f}"
-            )
-            return candle
+            self.notifier.clear_error("signal_ohlcv", f"{used_source} 5m OHLCV feed")
         except Exception as exc:
-            logger.error(f"Error fetching 5m OHLCV: {exc}")
+            logger.error(f"Error fetching 5m OHLCV from {used_source}: {exc}")
             self.notifier.heartbeat_error(
-                "blofin_ohlcv", ["Error fetching 5m OHLCV from exchange:", str(exc)]
+                "signal_ohlcv", [f"Error fetching 5m OHLCV from {used_source}:", str(exc)]
+            )
+            if use_binance and self.cfg.candle_fallback_to_blofin:
+                try:
+                    batch = await self.exchange.fetch_ohlcv(
+                        symbol=self.cfg.ticker,
+                        timeframe="5m",
+                        limit=4,
+                    )
+                    used_source = f"{self.cfg.exchange_name.upper()} (fallback)"
+                except Exception as fb_exc:
+                    logger.error(f"BloFin fallback 5m OHLCV also failed: {fb_exc}")
+                    return None
+            else:
+                return None
+
+        if not batch:
+            return None
+
+        current_open_ms = self._current_5m_open_ms()
+        expected_closed_ms = current_open_ms - 300_000
+        closed = [r for r in batch if int(r[0]) < current_open_ms]
+        if not closed:
+            return None
+
+        newest_row = max(closed, key=lambda r: int(r[0]))
+        newest_ts = int(newest_row[0])
+        if newest_ts <= self.last_evaluated_5m_ms:
+            return None
+        # If the just-closed bar isn't finalized yet at +10s, let retry loop re-check shortly
+        if strict_expected and self.last_evaluated_5m_ms > 0 and newest_ts < expected_closed_ms:
+            logger.info(
+                f"{used_source} bar {expected_closed_ms} not finalized yet "
+                f"(newest={newest_ts}) — waiting for retry."
             )
             return None
+
+        # Auto-heal gaps > 15m so rolling 7D FRVP stays complete
+        if (
+            self.cfg.enable_value_sweep
+            and not self.candles_df.empty
+            and (newest_ts - int(self.candles_df.index[-1].timestamp() * 1000)) > 15 * 60 * 1000
+        ):
+            await self.warmup_candles(self.cfg.candle_warmup_bars)
+        else:
+            self._append_closed_rows(closed)
+
+        candle = Candle(
+            timestamp=newest_ts,
+            open=float(newest_row[1]),
+            high=float(newest_row[2]),
+            low=float(newest_row[3]),
+            close=float(newest_row[4]),
+            volume=float(newest_row[5]),
+        )
+        self.last_evaluated_5m_ms = newest_ts
+        self._last_signal_close = candle.close
+        logger.info(
+            f"Closed 5m candle ({used_source}) {candle.dt_utc.strftime('%H:%M')} UTC | "
+            f"O={candle.open:.1f} H={candle.high:.1f} L={candle.low:.1f} C={candle.close:.1f}"
+        )
+        return candle
 
     async def get_last_candle(self) -> Optional[Candle]:
         """Backwards-compatible alias for fetch_latest_closed_candle."""
@@ -569,6 +722,104 @@ class Exchange:
         for liquidation in list(self.liquidation_set.liquidations):
             await self.handle_liquidation(liquidation, last_candle, eval_now)
 
+    def _compute_value_sweep_tp_pct(self, va_width_pct: float) -> float:
+        if self.cfg.value_sweep_tp_mode == "va_width":
+            raw = self.cfg.value_sweep_tp_va_mult * va_width_pct
+            return round(
+                max(self.cfg.value_sweep_tp_min_pct, min(self.cfg.value_sweep_tp_max_pct, raw)),
+                2,
+            )
+        return round(self.cfg.value_sweep_tp_fixed_pct, 2)
+
+    def _has_open_or_active_direction(self, direction: str) -> bool:
+        for p in self.positions:
+            p_dir = str(p.get("Direction", "")).lower()
+            if p_dir == direction:
+                return True
+        if direction in self._active_entry_directions.values():
+            return True
+        return False
+
+    def _has_waiting_value_sweep_direction(self, direction: str) -> bool:
+        for p in self.positions_to_open:
+            if direction == LONG and p.long_above is not None and p.long_strategy == "value_sweep":
+                return True
+            if direction == SHORT and p.short_below is not None and p.short_strategy == "value_sweep":
+                return True
+        return False
+
+    def _evaluate_value_sweep_setup(
+        self, liquidation: Liquidation, confirm_candle: Candle
+    ) -> Optional[Tuple[float, float, float, dict]]:
+        """Evaluate strictly causal 7D FRVP Value Sweep setup on a confirmed liquidation."""
+        if not self.cfg.enable_value_sweep:
+            return None
+
+        liq_dt = datetime.fromtimestamp(liquidation.candle.timestamp / 1000)
+        if liq_dt.weekday() not in self.cfg.value_sweep_days:
+            return None
+        if liquidation.amount < self.cfg.value_sweep_min_liquidation:
+            return None
+
+        direction = liquidation.direction
+        if self.cfg.value_sweep_no_overlap and (
+            self._has_open_or_active_direction(direction)
+            or self._has_waiting_value_sweep_direction(direction)
+        ):
+            logger.info(
+                f"[VALUE SWEEP] Skipping {liquidation._id} ({direction}) — overlap guard active."
+            )
+            return None
+
+        va_bars = self.cfg.value_sweep_va_days * 288
+        slope_bars = self.cfg.value_sweep_slope_days * 288
+        if self.candles_df.empty or len(self.candles_df) < va_bars + slope_bars:
+            return None
+
+        liq_ts_utc = pd.Timestamp(liquidation.candle.timestamp, unit="ms", tz="UTC")
+        end_pos = int(self.candles_df.index.searchsorted(liq_ts_utc, side="left"))
+        snap = compute_weekly_frvp_snapshot(
+            self.candles_df,
+            end_pos=end_pos,
+            ref_price=liquidation.candle.close,
+            va_bars=va_bars,
+            slope_bars=slope_bars,
+            va_pct=self.cfg.value_sweep_va_pct,
+        )
+        if snap is None or snap.slope is None:
+            return None
+
+        conf_ts_utc = pd.Timestamp(confirm_candle.timestamp, unit="ms", tz="UTC")
+        win = self.candles_df[
+            (self.candles_df.index >= liq_ts_utc) & (self.candles_df.index <= conf_ts_utc)
+        ]
+        if not win.empty:
+            sw_low = float(win["low"].min())
+            sw_high = float(win["high"].max())
+        else:
+            sw_low = min(liquidation.candle.low, confirm_candle.low)
+            sw_high = max(liquidation.candle.high, confirm_candle.high)
+
+        if direction == LONG and not (sw_low < snap.val and snap.slope > 0.0):
+            return None
+        if direction == SHORT and not (sw_high > snap.vah and snap.slope < 0.0):
+            return None
+
+        tp_pct = self._compute_value_sweep_tp_pct(snap.width_pct)
+        sl_pct = round(self.cfg.value_sweep_sl_pct, 2)
+        meta = {
+            "val": round(snap.val, 1),
+            "vah": round(snap.vah, 1),
+            "width_pct": round(snap.width_pct, 2),
+            "slope_pct": round(snap.slope * 100.0, 3),
+        }
+        logger.info(
+            f"[VALUE SWEEP] Armed {direction.upper()} on {liquidation._id}: "
+            f"VA=[{meta['val']:,.1f}, {meta['vah']:,.1f}] ({meta['width_pct']:.2f}%) "
+            f"slope={meta['slope_pct']:+.3f}% -> TP={tp_pct}% SL={sl_pct}%"
+        )
+        return tp_pct, sl_pct, round(self.cfg.value_sweep_weight, 2), meta
+
     async def handle_liquidation(
         self, liquidation: Liquidation, last_candle: Candle, eval_now: datetime
     ) -> None:
@@ -598,57 +849,84 @@ class Exchange:
         if liquidation in self.liquidation_set.liquidations:
             self.liquidation_set.liquidations.remove(liquidation)
 
+        # 1. Existing Reversed strategy (unchanged — only active on liquidation_days)
         reversed_trade = False
         reversed_tp: Optional[float] = None
         reversed_sl: Optional[float] = None
         reversed_weight: Optional[float] = None
 
-        reversed_algorithm_input = await self.get_algorithm_input_file(
-            strategy_type="reversed", input_date=liquidation_datetime.date()
-        )
-        for row in reversed_algorithm_input.itertuples():
-            if row.hour == liquidation_datetime.hour:
-                reversed_trade = bool(row.trade_lvl2)
-                if reversed_trade:
-                    reversed_tp = (
-                        row.tp
-                        if not self.cfg.smooth_out_setups
-                        else round(row.tp * (1.0 - self.cfg.smooth_amount), 2)
-                    )
-                    reversed_weight = round(min(row.performance_lvl2 / 5.0, 1.0), 2)
-                    reversed_sl = (
-                        row.sl
-                        if not self.cfg.smooth_out_setups
-                        else round(row.sl * (1.0 + self.cfg.smooth_amount), 2)
-                    )
+        if liquidation.on_liquidation_days:
+            reversed_algorithm_input = await self.get_algorithm_input_file(
+                strategy_type="reversed", input_date=liquidation_datetime.date()
+            )
+            for row in reversed_algorithm_input.itertuples():
+                if row.hour == liquidation_datetime.hour:
+                    reversed_trade = bool(row.trade_lvl2)
+                    if reversed_trade:
+                        reversed_tp = (
+                            row.tp
+                            if not self.cfg.smooth_out_setups
+                            else round(row.tp * (1.0 - self.cfg.smooth_amount), 2)
+                        )
+                        reversed_weight = round(min(row.performance_lvl2 / 5.0, 1.0), 2)
+                        reversed_sl = (
+                            row.sl
+                            if not self.cfg.smooth_out_setups
+                            else round(row.sl * (1.0 + self.cfg.smooth_amount), 2)
+                        )
+
+        # 2. New Value Sweep strategy (7D FRVP sweep + weekly slope — opposite OCO side)
+        vs_setup = self._evaluate_value_sweep_setup(liquidation, last_candle)
+        vs_trade = vs_setup is not None
 
         long_above = short_below = None
         long_tp = long_sl = long_weight = None
         short_tp = short_sl = short_weight = None
+        long_strategy = short_strategy = "reversed"
         cancel_above = cancel_below = None
         prec = self.cfg.price_precision
 
         if liquidation.direction == LONG:
             below_price = round(last_candle.close * 0.996, prec)
+            above_price = round(last_candle.close * 1.004, prec)
             if reversed_trade:
                 short_below = below_price
                 short_tp = reversed_tp
                 short_sl = reversed_sl
                 short_weight = reversed_weight
+                short_strategy = "reversed"
             else:
                 cancel_below = below_price
-            cancel_above = round(last_candle.close * 1.004, prec)
+            if vs_trade:
+                vs_tp, vs_sl, vs_weight, _ = vs_setup
+                long_above = above_price
+                long_tp = vs_tp
+                long_sl = vs_sl
+                long_weight = vs_weight
+                long_strategy = "value_sweep"
+            else:
+                cancel_above = above_price
 
         elif liquidation.direction == SHORT:
             above_price = round(last_candle.close * 1.004, prec)
+            below_price = round(last_candle.close * 0.996, prec)
             if reversed_trade:
                 long_above = above_price
                 long_tp = reversed_tp
                 long_sl = reversed_sl
                 long_weight = reversed_weight
+                long_strategy = "reversed"
             else:
                 cancel_above = above_price
-            cancel_below = round(last_candle.close * 0.996, prec)
+            if vs_trade:
+                vs_tp, vs_sl, vs_weight, _ = vs_setup
+                short_below = below_price
+                short_tp = vs_tp
+                short_sl = vs_sl
+                short_weight = vs_weight
+                short_strategy = "value_sweep"
+            else:
+                cancel_below = below_price
 
         if cancel_above is not None and cancel_below is not None:
             logger.info(
@@ -671,6 +949,9 @@ class Exchange:
             long_weight=long_weight,
             cancel_above=cancel_above,
             cancel_below=cancel_below,
+            long_strategy=long_strategy,
+            short_strategy=short_strategy,
+            created_at_ts=int(eval_now_rounded.timestamp()),
         )
         self.positions_to_open.append(position_to_open)
         self._save_state()
@@ -686,6 +967,35 @@ class Exchange:
         eval_now: datetime,
     ) -> None:
         """Evaluate one waiting setup against the newly closed candle."""
+        eval_now_rounded = eval_now.replace(second=0, microsecond=0)
+
+        # Expire waiting value_sweep legs after value_sweep_max_wait_hours
+        if position_to_open.created_at_ts > 0 and self.cfg.value_sweep_max_wait_hours > 0:
+            elapsed_sec = eval_now_rounded.timestamp() - position_to_open.created_at_ts
+            if elapsed_sec > self.cfg.value_sweep_max_wait_hours * 3600:
+                changed = False
+                if position_to_open.long_above is not None and position_to_open.long_strategy == "value_sweep":
+                    position_to_open.cancel_above = position_to_open.long_above
+                    position_to_open.long_above = None
+                    position_to_open.long_tp = position_to_open.long_sl = position_to_open.long_weight = None
+                    changed = True
+                if position_to_open.short_below is not None and position_to_open.short_strategy == "value_sweep":
+                    position_to_open.cancel_below = position_to_open.short_below
+                    position_to_open.short_below = None
+                    position_to_open.short_tp = position_to_open.short_sl = position_to_open.short_weight = None
+                    changed = True
+                if changed:
+                    if position_to_open.long_above is None and position_to_open.short_below is None:
+                        if position_to_open in self.positions_to_open:
+                            self.positions_to_open.remove(position_to_open)
+                        logger.info(f"[VALUE SWEEP] Expired waiting setup {position_to_open._id}")
+                        self._save_state()
+                        return
+                    logger.info(
+                        f"[VALUE SWEEP] Expired value_sweep leg on {position_to_open._id}; keeping reversed leg."
+                    )
+                    self._save_state()
+
         long_above = bool(
             position_to_open.long_above is not None
             and last_candle.close > position_to_open.long_above
@@ -729,16 +1039,14 @@ class Exchange:
             )
             return
 
-        # Either enter or cancel due to forbidden candle count
+        # Either enter or cancel
         if position_to_open in self.positions_to_open:
             self.positions_to_open.remove(position_to_open)
             self._save_state()
 
-        eval_now_rounded = eval_now.replace(second=0, microsecond=0)
         first_candle_after_confirmation = datetime.fromtimestamp(
             position_to_open.liquidation.time
         ) + (position_to_open.candles_before_confirmation + 1) * timedelta(minutes=5)
-        # Fixed: use total_seconds() so setups waiting >24h never wrap around via .seconds
         nr_of_candles_before_entry = int(
             round(
                 (eval_now_rounded - first_candle_after_confirmation).total_seconds()
@@ -754,8 +1062,14 @@ class Exchange:
         )
         relation = "above" if long_above else "below"
         direction = LONG if long_above else SHORT
+        strategy_name = (
+            position_to_open.long_strategy if long_above else position_to_open.short_strategy
+        )
 
-        if nr_of_candles_before_entry in self.cfg.forbidden_nr_of_candles_before_entry:
+        if (
+            strategy_name == "reversed"
+            and nr_of_candles_before_entry in self.cfg.forbidden_nr_of_candles_before_entry
+        ):
             info = {
                 "Setup ID": position_to_open._id,
                 "Status": "Canceled",
@@ -764,6 +1078,16 @@ class Exchange:
             }
             logger.info(f"Setup canceled: {info}")
             self.notifier.waiting([get_discord_table(info)])
+            return
+
+        if (
+            strategy_name == "value_sweep"
+            and self.cfg.value_sweep_no_overlap
+            and self._has_open_or_active_direction(direction)
+        ):
+            logger.info(
+                f"[VALUE SWEEP] Canceling triggered {position_to_open._id} ({direction}) — overlap active."
+            )
             return
 
         weight = (
@@ -776,15 +1100,36 @@ class Exchange:
             position_to_open.long_tp if long_above else position_to_open.short_tp
         )
 
+        # Refresh dynamic 7D VA-width TP right before entry for zero-lookahead parity
+        if (
+            strategy_name == "value_sweep"
+            and self.cfg.value_sweep_tp_mode == "va_width"
+            and not self.candles_df.empty
+        ):
+            va_bars = self.cfg.value_sweep_va_days * 288
+            fresh_snap = compute_weekly_frvp_snapshot(
+                self.candles_df,
+                end_pos=len(self.candles_df),
+                ref_price=last_candle.close,
+                va_bars=va_bars,
+                slope_bars=0,
+                va_pct=self.cfg.value_sweep_va_pct,
+            )
+            if fresh_snap is not None:
+                takeprofit_pct = self._compute_value_sweep_tp_pct(fresh_snap.width_pct)
+
         raw_amount = self.position_size * float(weight) / float(stoploss_pct)
         amount = round(raw_amount, 1)
         amount = max(amount, self.min_contracts)
 
         entering_info = {
             "Setup ID": position_to_open._id,
+            "Strategy": strategy_name.replace("_", " ").upper(),
             "Status": f"Entering {direction.upper()}",
             "Close Price": f"{self._format_price(last_candle.close)} ({relation} {self._format_price(trigger_price)})",
             "Target Size": f"{amount:g} contract(s)",
+            "Take Profit": f"{float(takeprofit_pct):g}%",
+            "Stop Loss": f"{float(stoploss_pct):g}%",
             "Order Mode": (
                 "Dry Run"
                 if self.cfg.dry_run
@@ -805,6 +1150,8 @@ class Exchange:
             amount=amount,
             stoploss_percentage=float(stoploss_pct),
             takeprofit_percentage=float(takeprofit_pct),
+            strategy_name=strategy_name,
+            signal_close_price=last_candle.close,
         )
 
     # ------------------------------------------------------------------
@@ -818,7 +1165,10 @@ class Exchange:
         amount: float,
         stoploss_percentage: float,
         takeprofit_percentage: float,
+        strategy_name: str = "reversed",
+        signal_close_price: Optional[float] = None,
     ) -> asyncio.Task:
+        task_name = f"entry-{setup_id}-{direction}"
         task = asyncio.create_task(
             self._execute_entry_task(
                 setup_id=setup_id,
@@ -826,12 +1176,52 @@ class Exchange:
                 amount=amount,
                 stoploss_percentage=stoploss_percentage,
                 takeprofit_percentage=takeprofit_percentage,
+                strategy_name=strategy_name,
+                signal_close_price=signal_close_price,
             ),
-            name=f"entry-{setup_id}-{direction}",
+            name=task_name,
         )
         self._active_entry_tasks.add(task)
-        task.add_done_callback(self._active_entry_tasks.discard)
+        self._active_entry_directions[task_name] = direction
+
+        def _cleanup(t: asyncio.Task) -> None:
+            self._active_entry_tasks.discard(t)
+            self._active_entry_directions.pop(task_name, None)
+
+        task.add_done_callback(_cleanup)
         return task
+
+    async def _check_exchange_basis(
+        self, setup_id: str, direction: str, signal_close_price: Optional[float]
+    ) -> Tuple[bool, Optional[float]]:
+        """Check BloFin mid vs signal exchange (Binance) close; abort if basis exceeds cap."""
+        if signal_close_price is None or signal_close_price <= 0:
+            return True, None
+        quote = await self.get_bid_ask()
+        if quote is None:
+            return True, None
+        bid, ask, _ = quote
+        blofin_mid = 0.5 * (bid + ask)
+        basis_bps = (blofin_mid - signal_close_price) / signal_close_price * 10_000.0
+        logger.info(
+            f"[{setup_id}] Exchange basis (BloFin mid vs signal close): {basis_bps:+.1f} bps "
+            f"(BloFin={blofin_mid:,.1f}, signal={signal_close_price:,.1f})"
+        )
+        if (
+            not self.cfg.dry_run
+            and self.cfg.max_exchange_basis_pct > 0
+            and abs(basis_bps) / 100.0 > self.cfg.max_exchange_basis_pct
+        ):
+            msg = {
+                "Setup ID": setup_id,
+                "Status": "Aborted (Basis Guard)",
+                "Direction": direction.upper(),
+                "Basis": f"{basis_bps:+.1f} bps (limit ±{self.cfg.max_exchange_basis_pct * 100:.0f} bps)",
+            }
+            logger.warning(f"Entry aborted by basis guard: {msg}")
+            self.notifier.waiting([get_discord_table(msg)], mention=True)
+            return False, round(basis_bps, 1)
+        return True, round(basis_bps, 1)
 
     async def _execute_entry_task(
         self,
@@ -840,8 +1230,16 @@ class Exchange:
         amount: float,
         stoploss_percentage: float,
         takeprofit_percentage: float,
+        strategy_name: str = "reversed",
+        signal_close_price: Optional[float] = None,
     ) -> Optional[EntryExecutionResult]:
         try:
+            ok, basis_bps = await self._check_exchange_basis(
+                setup_id, direction, signal_close_price
+            )
+            if not ok:
+                return None
+
             if self.cfg.dry_run:
                 return await self._dry_run_entry(
                     setup_id=setup_id,
@@ -849,22 +1247,29 @@ class Exchange:
                     amount=amount,
                     stoploss_percentage=stoploss_percentage,
                     takeprofit_percentage=takeprofit_percentage,
+                    strategy_name=strategy_name,
+                    basis_bps=basis_bps,
                 )
-            if self.cfg.entry_order_type == "limit_chase":
+            elif self.cfg.entry_order_type == "limit_chase":
                 return await self._limit_chase_entry(
                     setup_id=setup_id,
                     direction=direction,
                     amount=amount,
                     stoploss_percentage=stoploss_percentage,
                     takeprofit_percentage=takeprofit_percentage,
+                    strategy_name=strategy_name,
+                    basis_bps=basis_bps,
                 )
-            return await self._market_entry(
-                setup_id=setup_id,
-                direction=direction,
-                amount=amount,
-                stoploss_percentage=stoploss_percentage,
-                takeprofit_percentage=takeprofit_percentage,
-            )
+            else:
+                return await self._market_entry(
+                    setup_id=setup_id,
+                    direction=direction,
+                    amount=amount,
+                    stoploss_percentage=stoploss_percentage,
+                    takeprofit_percentage=takeprofit_percentage,
+                    strategy_name=strategy_name,
+                    basis_bps=basis_bps,
+                )
         except asyncio.CancelledError:
             logger.warning(f"Entry task for {setup_id} ({direction}) was canceled.")
             raise
@@ -1083,6 +1488,8 @@ class Exchange:
         amount: float,
         stoploss_percentage: float,
         takeprofit_percentage: float,
+        strategy_name: str = "reversed",
+        basis_bps: Optional[float] = None,
     ) -> EntryExecutionResult:
         """Chase a post-only maker limit entry with cancel/reconcile/re-quote and market fallback."""
         loop = asyncio.get_running_loop()
@@ -1387,6 +1794,8 @@ class Exchange:
             duration_sec=duration_sec,
             execution_label=execution_label,
             success=True,
+            strategy_name=strategy_name,
+            basis_bps=basis_bps,
         )
         self._publish_trade_result(result)
         return result
@@ -1398,6 +1807,8 @@ class Exchange:
         amount: float,
         stoploss_percentage: float,
         takeprofit_percentage: float,
+        strategy_name: str = "reversed",
+        basis_bps: Optional[float] = None,
     ) -> EntryExecutionResult:
         """Immediate market entry with SL verification and retried TP from actual avg fill price."""
         loop = asyncio.get_running_loop()
@@ -1479,6 +1890,8 @@ class Exchange:
                 duration_sec=loop.time() - start_mono,
                 execution_label="Market",
                 success=True,
+                strategy_name=strategy_name,
+                basis_bps=basis_bps,
             )
             self._publish_trade_result(result)
             return result
@@ -1509,6 +1922,8 @@ class Exchange:
         amount: float,
         stoploss_percentage: float,
         takeprofit_percentage: float,
+        strategy_name: str = "reversed",
+        basis_bps: Optional[float] = None,
     ) -> EntryExecutionResult:
         """Paper-trade entry simulator against live ticker feeds (no private orders sent)."""
         loop = asyncio.get_running_loop()
@@ -1551,6 +1966,8 @@ class Exchange:
                 execution_label="Market (Simulated)",
                 dry_run=True,
                 success=True,
+                strategy_name=strategy_name,
+                basis_bps=basis_bps,
             )
             self._publish_trade_result(result)
             return result
@@ -1641,6 +2058,8 @@ class Exchange:
             ),
             dry_run=True,
             success=True,
+            strategy_name=strategy_name,
+            basis_bps=basis_bps,
         )
         self._publish_trade_result(result)
         return result

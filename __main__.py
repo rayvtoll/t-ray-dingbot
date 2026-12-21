@@ -56,6 +56,7 @@ async def main() -> None:
 
         startup_info = cfg.summary_dict()
         startup_info["Coinalyze Markets"] = len(scanner.symbols)
+        startup_info["Warmed Candles"] = len(exchange.candles_df)
         startup_info["Initial Position Size"] = f"{exchange.position_size:g} contract(s) base"
         startup_info["Restored Liquidations"] = len(liquidation_set.liquidations)
         startup_info["Restored Setups"] = len(exchange.positions_to_open)
@@ -154,6 +155,8 @@ async def main() -> None:
                 heartbeat_status = {
                     "Status": "Healthy",
                     "Mode": "Dry Run (Paper)" if cfg.dry_run else "Live",
+                    "Candle Source": exchange._candle_source_label(),
+                    "Warmed Candles": len(exchange.candles_df),
                     "Coinalyze Markets": len(scanner.symbols),
                     "Pending Liquidations": len(liquidation_set.liquidations),
                     "Waiting Setups": len(exchange.positions_to_open),
