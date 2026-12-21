@@ -6,7 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -69,6 +69,7 @@ def _make_config(state_dir: Path, **overrides) -> BotConfig:
         enable_value_sweep=True,
         value_sweep_days=frozenset({0, 1, 2, 3, 4, 5, 6}),
         value_sweep_min_liquidation_amount=10000.0,
+        value_sweep_sl_mode="wf_6m",
         value_sweep_sl_pct=1.0,
         value_sweep_tp_mode="va_width",
         value_sweep_tp_fixed_pct=3.0,
@@ -308,6 +309,53 @@ class BinanceFeedAndValueSweepTests(unittest.IsolatedAsyncioTestCase):
         added_big = await scanner.handle_liquidation_set(sat_candle, [{"t": sat_ts // 1000, "l": 12000, "s": 0}])
         self.assertTrue(added_big)
         self.assertFalse(liq_set.liquidations[0].on_liquidation_days)
+
+    async def test_value_sweep_wf_6m_sl_csv_resolution_and_fallbacks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            in_dir = Path(tmp)
+            cfg = _make_config(self.state_dir, value_sweep_sl_mode="wf_6m", value_sweep_sl_pct=1.0)
+            ex = Exchange(cfg, LiquidationSet(liquidations=[]), DiscordNotifier(cfg), exchange_client=_FakeClient())
+
+            # Empty directory -> safe fallback to 1.0%
+            sl_fb, src_fb = ex._resolve_value_sweep_sl_pct(date(2026, 12, 21), input_dir=in_dir)
+            self.assertEqual(sl_fb, 1.0)
+            self.assertEqual(src_fb, "fallback")
+
+            # Earlier week CSV exists -> latest fallback
+            f_old = in_dir / "algorithm_input-BTCUSDT-2026-12-14-value_sweep-sl.csv"
+            f_old.write_text(
+                "input_date,sl,score_6m,trades_6m,win_rate_6m,lookback_days,min_liq\n"
+                "2026-12-14,1.2,5.0,15,40.0,180,10000.0\n",
+                encoding="utf-8",
+            )
+            sl_old, src_old = ex._resolve_value_sweep_sl_pct(date(2026, 12, 21), input_dir=in_dir)
+            self.assertEqual(sl_old, 1.2)
+            self.assertIn("2026-12-14-value_sweep-sl.csv", src_old)
+
+            # Exact date CSV wins
+            f_exact = in_dir / "algorithm_input-BTCUSDT-2026-12-21-value_sweep-sl.csv"
+            f_exact.write_text(
+                "input_date,sl,score_6m,trades_6m,win_rate_6m,lookback_days,min_liq\n"
+                "2026-12-21,1.5,9.24,18,33.3,180,10000.0\n",
+                encoding="utf-8",
+            )
+            sl_ex, src_ex = ex._resolve_value_sweep_sl_pct(date(2026, 12, 21), input_dir=in_dir)
+            self.assertEqual(sl_ex, 1.5)
+            self.assertIn("2026-12-21-value_sweep-sl.csv", src_ex)
+
+            # Out-of-bounds SL falls back safely
+            f_bad = in_dir / "algorithm_input-BTCUSDT-2026-12-28-value_sweep-sl.csv"
+            f_bad.write_text("input_date,sl\n2026-12-28,99.0\n", encoding="utf-8")
+            sl_bad, src_bad = ex._resolve_value_sweep_sl_pct(date(2026, 12, 28), input_dir=in_dir)
+            self.assertEqual(sl_bad, 1.0)
+            self.assertEqual(src_bad, "fallback")
+
+            # Fixed mode ignores CSV
+            cfg_fix = _make_config(self.state_dir, value_sweep_sl_mode="fixed", value_sweep_sl_pct=1.0)
+            ex_fix = Exchange(cfg_fix, LiquidationSet(liquidations=[]), DiscordNotifier(cfg_fix), exchange_client=_FakeClient())
+            sl_fx, src_fx = ex_fix._resolve_value_sweep_sl_pct(date(2026, 12, 21), input_dir=in_dir)
+            self.assertEqual(sl_fx, 1.0)
+            self.assertEqual(src_fx, "fixed")
 
     async def test_legacy_bot_state_json_backwards_compatible(self):
         cfg = _make_config(self.state_dir)

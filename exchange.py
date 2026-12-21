@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import time
 from copy import deepcopy
@@ -722,6 +723,54 @@ class Exchange:
         for liquidation in list(self.liquidation_set.liquidations):
             await self.handle_liquidation(liquidation, last_candle, eval_now)
 
+    def _resolve_value_sweep_sl_pct(
+        self,
+        input_date: date,
+        input_dir: Path = Path("algorithm_input"),
+    ) -> Tuple[float, str]:
+        """Resolve weekly WF 6m Value Sweep SL CSV with safe fallback to configured fixed SL."""
+        fallback = round(self.cfg.value_sweep_sl_pct, 2)
+        if self.cfg.value_sweep_sl_mode != "wf_6m":
+            return fallback, "fixed"
+
+        chosen: Optional[Path] = None
+        exact = input_dir / f"algorithm_input-BTCUSDT-{input_date}-value_sweep-sl.csv"
+        if exact.is_file():
+            chosen = exact
+        elif input_dir.is_dir():
+            matches = sorted(
+                p
+                for p in input_dir.iterdir()
+                if p.is_file()
+                and p.name.startswith("algorithm_input-BTCUSDT-")
+                and p.name.endswith("-value_sweep-sl.csv")
+            )
+            if matches:
+                chosen = matches[-1]
+
+        if chosen is None:
+            if not getattr(self, "_warned_missing_vs_sl_csv", False):
+                self._warned_missing_vs_sl_csv = True
+                logger.warning(
+                    f"[VALUE SWEEP] No *-value_sweep-sl.csv found in {input_dir}; "
+                    f"falling back to SL={fallback}%."
+                )
+            return fallback, "fallback"
+
+        try:
+            df = pd.read_csv(chosen)
+            if df.empty or "sl" not in df.columns:
+                raise ValueError("empty CSV or missing 'sl' column")
+            val = float(df.iloc[-1]["sl"])
+            if not math.isfinite(val) or not (0.4 <= val <= 5.0):
+                raise ValueError(f"SL={val!r} out of allowed bounds [0.4, 5.0]")
+            return round(val, 2), f"wf_6m:{chosen.name}"
+        except Exception as exc:
+            logger.warning(
+                f"[VALUE SWEEP] Failed reading {chosen} ({exc}); falling back to SL={fallback}%."
+            )
+            return fallback, "fallback"
+
     def _compute_value_sweep_tp_pct(self, va_width_pct: float) -> float:
         if self.cfg.value_sweep_tp_mode == "va_width":
             raw = self.cfg.value_sweep_tp_va_mult * va_width_pct
@@ -806,17 +855,18 @@ class Exchange:
             return None
 
         tp_pct = self._compute_value_sweep_tp_pct(snap.width_pct)
-        sl_pct = round(self.cfg.value_sweep_sl_pct, 2)
+        sl_pct, sl_source = self._resolve_value_sweep_sl_pct(liq_dt.date())
         meta = {
             "val": round(snap.val, 1),
             "vah": round(snap.vah, 1),
             "width_pct": round(snap.width_pct, 2),
             "slope_pct": round(snap.slope * 100.0, 3),
+            "sl_source": sl_source,
         }
         logger.info(
             f"[VALUE SWEEP] Armed {direction.upper()} on {liquidation._id}: "
             f"VA=[{meta['val']:,.1f}, {meta['vah']:,.1f}] ({meta['width_pct']:.2f}%) "
-            f"slope={meta['slope_pct']:+.3f}% -> TP={tp_pct}% SL={sl_pct}%"
+            f"slope={meta['slope_pct']:+.3f}% -> TP={tp_pct}% SL={sl_pct}% ({sl_source})"
         )
         return tp_pct, sl_pct, round(self.cfg.value_sweep_weight, 2), meta
 

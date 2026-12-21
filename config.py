@@ -74,6 +74,7 @@ class BotConfig:
     enable_value_sweep: bool = True
     value_sweep_days: frozenset[int] = frozenset({0, 1, 2, 3, 4, 5, 6})
     value_sweep_min_liquidation_amount: float = 10000.0
+    value_sweep_sl_mode: str = "wf_6m"  # "wf_6m" | "fixed"
     value_sweep_sl_pct: float = 1.0
     value_sweep_tp_mode: str = "va_width"  # "va_width" | "fixed"
     value_sweep_tp_fixed_pct: float = 3.0
@@ -140,8 +141,13 @@ class BotConfig:
                 if self.value_sweep_tp_mode == "va_width"
                 else f"{self.value_sweep_tp_fixed_pct:g}% fixed"
             )
+            sl_desc = (
+                f"WF 6m (fallback {self.value_sweep_sl_pct:g}%)"
+                if self.value_sweep_sl_mode == "wf_6m"
+                else f"{self.value_sweep_sl_pct:g}% fixed"
+            )
             summary["Value Sweep"] = (
-                f"ON (SL={self.value_sweep_sl_pct:g}%, TP={tp_desc}, "
+                f"ON (SL={sl_desc}, TP={tp_desc}, "
                 f"minLiq=${self.value_sweep_min_liquidation_amount:,.0f}, weight={self.value_sweep_weight:g})"
             )
         else:
@@ -164,6 +170,13 @@ def load_config() -> BotConfig:
     if candle_data_source not in ("binance", "blofin"):
         raise ValueError(
             f"Invalid CANDLE_DATA_SOURCE={candle_data_source!r}; expected 'binance' or 'blofin'."
+        )
+    value_sweep_sl_mode = str(
+        config("VALUE_SWEEP_SL_MODE", default="wf_6m")
+    ).strip().lower()
+    if value_sweep_sl_mode not in ("wf_6m", "fixed"):
+        raise ValueError(
+            f"Invalid VALUE_SWEEP_SL_MODE={value_sweep_sl_mode!r}; expected 'wf_6m' or 'fixed'."
         )
     value_sweep_tp_mode = str(
         config("VALUE_SWEEP_TP_MODE", default="va_width")
@@ -261,6 +274,7 @@ def load_config() -> BotConfig:
             config("VALUE_SWEEP_DAYS", cast=Csv(int), default="0,1,2,3,4,5,6")
         ),
         value_sweep_min_liquidation_amount=value_sweep_min_liquidation_amount,
+        value_sweep_sl_mode=value_sweep_sl_mode,
         value_sweep_sl_pct=config("VALUE_SWEEP_SL_PCT", cast=float, default=1.0),
         value_sweep_tp_mode=value_sweep_tp_mode,
         value_sweep_tp_fixed_pct=config("VALUE_SWEEP_TP_FIXED_PCT", cast=float, default=3.0),
