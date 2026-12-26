@@ -105,6 +105,7 @@ class FakeCCXT:
         self.open_orders = []
         self.closed_orders = []
         self.tpsl_orders = []
+        self.positions = []
         self.tickers = []
         self.balance = {"USDT": {"total": 1000.0}}
         self.create_order_side_effect = None
@@ -184,6 +185,9 @@ class FakeCCXT:
         if params and params.get("tpsl"):
             return list(self.tpsl_orders)
         return list(self.open_orders)
+
+    async def fetch_positions(self, symbols=None):
+        return list(self.positions)
 
     async def fetch_closed_orders(self, symbol=None, limit=30):
         return list(self.closed_orders)
@@ -539,11 +543,22 @@ class LimitChaseExecutionTests(unittest.IsolatedAsyncioTestCase):
             fake.created_orders.append(rec)
             if oid == "1":
                 fake.open_orders = [{"id": "1", "filled": 0.6, "average": 100000.0, "price": 100000.0}]
+            elif params.get("tpsl") and "stopLossPrice" in params:
+                fake.tpsl_orders.append(
+                    {
+                        "id": f"tpsl-{oid}",
+                        "info": {
+                            "positionSide": params.get("positionSide", "long"),
+                            "size": str(amount),
+                            "slTriggerPrice": str(params["stopLossPrice"]),
+                        },
+                    }
+                )
             elif type == "market" and "stopLossPrice" not in params:
                 # Market fallback must be ONLY 0.4 remaining contracts!
                 rec["filled"] = amount
                 rec["average"] = 100010.0
-                # Simulate NO TPSL created for partial/fallback to verify backup SL kicks in
+                # Simulate NO TPSL created for partial/fallback to verify native TPSL SL kicks in
             return rec
 
         def cancel_side_effect(order_id, symbol, params):
@@ -554,8 +569,8 @@ class LimitChaseExecutionTests(unittest.IsolatedAsyncioTestCase):
         fake.cancel_order_side_effect = cancel_side_effect
 
         with patch("exchange.POST_CANCEL_SETTLE_SEC", 0.01), patch(
-            "exchange.ORDER_RETRY_DELAY_SEC", 0.01
-        ):
+            "exchange.SL_SETTLE_DELAY_SEC", 0.01
+        ), patch("exchange.ORDER_RETRY_DELAY_SEC", 0.01):
             result = await ex._limit_chase_entry("s-part", LONG, 1.0, 1.0, 5.0)
 
         self.assertTrue(result.success)
@@ -569,16 +584,210 @@ class LimitChaseExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.filled_amount, 1.0)
         self.assertEqual(result.execution_label, "Partial Maker (60%) + Market")
 
-        # Backup SL placed for full 1.0 uncovered
-        backup_sl = [o for o in fake.created_orders if "stopLossPrice" in o["params"]]
-        self.assertEqual(len(backup_sl), 1)
-        self.assertEqual(backup_sl[0]["amount"], 1.0)
-        self.assertEqual(backup_sl[0]["params"]["stopLossPrice"], round(100004.0 * 0.99, 1))
+        # Native TPSL SLs cover full 1.0: immediate 0.6 on partial cancel + 0.4 backup
+        sl_orders = [o for o in fake.created_orders if "stopLossPrice" in o["params"]]
+        self.assertEqual(len(sl_orders), 2)
+        for slo in sl_orders:
+            self.assertTrue(slo["params"].get("tpsl"))
+            self.assertTrue(slo["params"].get("hedged"))
+            self.assertEqual(slo["params"].get("positionSide"), "long")
+            self.assertTrue(slo["params"].get("reduceOnly"))
+        self.assertAlmostEqual(sum(o["amount"] for o in sl_orders), 1.0, places=5)
+        self.assertAlmostEqual(sl_orders[0]["amount"], 0.6, places=5)
+        self.assertAlmostEqual(sl_orders[1]["amount"], 0.4, places=5)
+        self.assertEqual(sl_orders[1]["params"]["stopLossPrice"], round(100004.0 * 0.99, 1))
 
         # TP placed from actual weighted avg fill price
         tp_orders = [o for o in fake.created_orders if o["params"].get("reduceOnly") and o["type"] == "limit"]
         self.assertEqual(len(tp_orders), 1)
         self.assertEqual(tp_orders[0]["price"], round(100004.0 * 1.05, 1))
+
+    async def test_concurrent_limit_chases_with_partial_fills_get_full_sl_coverage(self):
+        _, _, fake, ex = self._make_exchange(
+            limit_chase_timeout_sec=0.25, limit_chase_interval_sec=0.04
+        )
+        fake.tickers = [
+            {"bid": 49279.0, "ask": 49280.0, "last": 49279.5},  # s1 trigger
+            {"bid": 49279.0, "ask": 49280.0, "last": 49279.5},  # s2 trigger
+            {"bid": 49279.0, "ask": 49280.0, "last": 49279.5},  # s1 place 34.1
+            {"bid": 49279.0, "ask": 49280.0, "last": 49279.5},  # s2 place 34.1
+            {"bid": 49285.0, "ask": 49286.0, "last": 49285.5},  # bid moves -> cancel both
+        ]
+        # Exact scenario from screenshot: 68.2 total LONG open (34.1 + 34.1)
+        fake.positions = [
+            {"info": {"positionSide": "long", "positions": "68.2", "averagePrice": "49279.2"}}
+        ]
+        order_roles = {}
+
+        def create_side_effect(symbol, type, side, amount, price, params):
+            oid = str(fake._next_id)
+            fake._next_id += 1
+            rec = {"id": oid, "type": type, "side": side, "amount": amount, "price": price, "params": params}
+            fake.created_orders.append(rec)
+            if params.get("tpsl") and "stopLossPrice" in params:
+                fake.tpsl_orders.append(
+                    {
+                        "id": f"tpsl-{oid}",
+                        "info": {
+                            "positionSide": params["positionSide"],
+                            "size": str(amount),
+                            "slTriggerPrice": str(params["stopLossPrice"]),
+                        },
+                    }
+                )
+            elif params.get("orderType") == "post_only":
+                if abs(amount - 34.1) < 0.01:
+                    role = "s1_p1" if "s1_p1" not in order_roles.values() else "s2_p1"
+                    order_roles[oid] = role
+                    partial = 20.5 if role == "s1_p1" else 11.0
+                    fake.open_orders.append({"id": oid, "filled": partial, "average": 49279.0, "price": price})
+                else:
+                    # Final legs fill completely AND attach BloFin TPSL SL
+                    fake.closed_orders.append({"id": oid, "status": "closed", "filled": amount, "average": price})
+                    fake.tpsl_orders.append(
+                        {
+                            "id": f"att-{oid}",
+                            "info": {
+                                "positionSide": "long",
+                                "size": str(amount),
+                                "slTriggerPrice": str(params["stopLoss"]["triggerPrice"]),
+                            },
+                        }
+                    )
+            return rec
+
+        def cancel_side_effect(order_id, symbol, params):
+            role = order_roles.get(order_id)
+            partial = 20.5 if role == "s1_p1" else 11.0
+            fake.open_orders = [o for o in fake.open_orders if o["id"] != order_id]
+            fake.closed_orders.append({"id": order_id, "status": "canceled", "filled": partial, "average": 49279.0})
+
+        fake.create_order_side_effect = create_side_effect
+        fake.cancel_order_side_effect = cancel_side_effect
+
+        with patch("exchange.POST_CANCEL_SETTLE_SEC", 0.01), patch(
+            "exchange.SL_SETTLE_DELAY_SEC", 0.01
+        ), patch("exchange.ORDER_RETRY_DELAY_SEC", 0.01):
+            r1, r2 = await asyncio.gather(
+                ex._limit_chase_entry("s1", LONG, 34.1, 0.9, 2.9),
+                ex._limit_chase_entry("s2", LONG, 34.1, 0.9, 2.9),
+            )
+
+        self.assertTrue(r1.success and r2.success)
+        total_sl = sum(float(o["info"]["size"]) for o in fake.tpsl_orders)
+        self.assertAlmostEqual(total_sl, 68.2, places=3)
+        native_sls = [o for o in fake.created_orders if "stopLossPrice" in o["params"]]
+        self.assertTrue(all(o["params"].get("tpsl") is True for o in native_sls))
+        self.assertAlmostEqual(sum(o["amount"] for o in native_sls), 31.5, places=3)
+
+    async def test_concurrent_chases_exchange_truth_catches_dropped_attached_sl(self):
+        _, _, fake, ex = self._make_exchange(
+            limit_chase_timeout_sec=0.25, limit_chase_interval_sec=0.04
+        )
+        fake.tickers = [{"bid": 49279.0, "ask": 49280.0, "last": 49279.5}]
+        # 68.2 open, only 13.6 + 23.1 = 36.7 attached SLs exist initially
+        fake.positions = [
+            {"info": {"positionSide": "long", "positions": "68.2", "averagePrice": "49279.2"}}
+        ]
+        fake.tpsl_orders = [
+            {"id": "att-1", "info": {"positionSide": "long", "size": "13.6", "slTriggerPrice": "48848.6"}},
+            {"id": "att-2", "info": {"positionSide": "long", "size": "23.1", "slTriggerPrice": "48846.4"}},
+        ]
+
+        def create_side_effect(symbol, type, side, amount, price, params):
+            oid = str(fake._next_id)
+            fake._next_id += 1
+            rec = {"id": oid, "type": type, "side": side, "amount": amount, "price": price, "params": params}
+            fake.created_orders.append(rec)
+            if params.get("tpsl") and "stopLossPrice" in params:
+                fake.tpsl_orders.append(
+                    {
+                        "id": f"tpsl-{oid}",
+                        "info": {
+                            "positionSide": params["positionSide"],
+                            "size": str(amount),
+                            "slTriggerPrice": str(params["stopLossPrice"]),
+                        },
+                    }
+                )
+            elif params.get("orderType") == "post_only":
+                fake.closed_orders.append({"id": oid, "status": "closed", "filled": amount, "average": price})
+            return rec
+
+        fake.create_order_side_effect = create_side_effect
+
+        with patch("exchange.SL_SETTLE_DELAY_SEC", 0.01), patch(
+            "exchange.ORDER_RETRY_DELAY_SEC", 0.01
+        ):
+            r1, r2 = await asyncio.gather(
+                ex._limit_chase_entry("s1", LONG, 34.1, 0.9, 2.9),
+                ex._limit_chase_entry("s2", LONG, 34.1, 0.9, 2.9),
+            )
+
+        self.assertTrue(r1.success and r2.success)
+        backup_sls = [o for o in fake.created_orders if "stopLossPrice" in o["params"]]
+        self.assertEqual(len(backup_sls), 1)
+        self.assertTrue(backup_sls[0]["params"].get("tpsl"))
+        self.assertAlmostEqual(backup_sls[0]["amount"], 31.5, places=3)
+        total_sl = sum(float(o["info"]["size"]) for o in fake.tpsl_orders)
+        self.assertAlmostEqual(total_sl, 68.2, places=3)
+
+    async def test_sl_watchdog_detects_and_repairs_unprotected_position(self):
+        cfg, notifier, fake, ex = self._make_exchange(
+            enable_sl_watchdog=True, sl_watchdog_fallback_pct=1.5
+        )
+        fake.tickers = [{"bid": 49279.0, "ask": 49280.0, "last": 49279.5}]
+        fake.positions = [
+            {
+                "info": {
+                    "positionSide": "long",
+                    "positions": "68.2",
+                    "averagePrice": "49279.2",
+                    "liquidationPrice": "44511.5",
+                }
+            }
+        ]
+        fake.tpsl_orders = [
+            {"id": "att-1", "info": {"positionSide": "long", "size": "13.6", "slTriggerPrice": "48848.6"}},
+            {"id": "att-2", "info": {"positionSide": "long", "size": "23.1", "slTriggerPrice": "48846.4"}},
+        ]
+
+        def create_side_effect(symbol, type, side, amount, price, params):
+            oid = str(fake._next_id)
+            fake._next_id += 1
+            rec = {"id": oid, "type": type, "side": side, "amount": amount, "price": price, "params": params}
+            fake.created_orders.append(rec)
+            if params.get("tpsl") and "stopLossPrice" in params:
+                fake.tpsl_orders.append(
+                    {
+                        "id": f"wd-{oid}",
+                        "info": {
+                            "positionSide": params["positionSide"],
+                            "size": str(amount),
+                            "slTriggerPrice": str(params["stopLossPrice"]),
+                        },
+                    }
+                )
+            return rec
+
+        fake.create_order_side_effect = create_side_effect
+
+        await ex.get_open_positions()
+
+        wd_sls = [o for o in fake.created_orders if "stopLossPrice" in o["params"]]
+        self.assertEqual(len(wd_sls), 1)
+        self.assertTrue(wd_sls[0]["params"].get("tpsl"))
+        self.assertTrue(wd_sls[0]["params"].get("hedged"))
+        self.assertEqual(wd_sls[0]["params"].get("positionSide"), "long")
+        self.assertAlmostEqual(wd_sls[0]["amount"], 31.5, places=3)
+        self.assertLess(wd_sls[0]["params"]["stopLossPrice"], 49279.0)
+
+        hb_msgs = [m for dm in notifier.queue if dm.channel_id == cfg.discord_channel_heartbeat_id for m in dm.messages]
+        self.assertTrue(any("URGENT SL Watchdog" in m for m in hb_msgs))
+
+        # Re-running watchdog once fully covered must NOT place a duplicate SL
+        await ex.get_open_positions()
+        self.assertEqual(len([o for o in fake.created_orders if "stopLossPrice" in o["params"]]), 1)
 
     async def test_post_only_rejection_recovers_and_fills(self):
         _, _, fake, ex = self._make_exchange(limit_chase_timeout_sec=2.0, limit_chase_interval_sec=0.02)

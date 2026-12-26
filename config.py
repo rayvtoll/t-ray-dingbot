@@ -88,6 +88,10 @@ class BotConfig:
     value_sweep_max_wait_hours: int = 12
     value_sweep_no_overlap: bool = True
 
+    # SL Watchdog (60s exchange-truth reconciliation + emergency native TPSL SL)
+    enable_sl_watchdog: bool = True
+    sl_watchdog_fallback_pct: float = 1.5
+
     def summary_dict(self) -> dict:
         active_days = [
             DAY_NAMES[d] for d in sorted(self.liquidation_days) if 0 <= d <= 6
@@ -220,6 +224,10 @@ def load_config() -> BotConfig:
         ),
         limit_chase_market_fallback=config(
             "LIMIT_CHASE_MARKET_FALLBACK", cast=bool, default=True
+        ),
+        enable_sl_watchdog=config("ENABLE_SL_WATCHDOG", cast=bool, default=True),
+        sl_watchdog_fallback_pct=config(
+            "SL_WATCHDOG_FALLBACK_PCT", cast=float, default=1.5
         ),
         candle_settle_delay_sec=config(
             "CANDLE_SETTLE_DELAY_SEC", cast=int, default=10

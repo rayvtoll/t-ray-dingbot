@@ -32,6 +32,7 @@ SHORT = "short"
 
 DEFAULT_DRY_RUN_BALANCE_USDT = 1000.0
 POST_CANCEL_SETTLE_SEC = 0.5
+SL_SETTLE_DELAY_SEC = 1.0
 ORDER_RETRY_ATTEMPTS = 3
 ORDER_RETRY_DELAY_SEC = 1.5
 EPS = 1e-9
@@ -108,6 +109,12 @@ class Exchange:
         self._position_size: Optional[float] = None
         self._active_entry_tasks: set[asyncio.Task] = set()
         self._active_entry_directions: Dict[str, str] = {}
+        self._sl_locks: Dict[str, asyncio.Lock] = {
+            LONG: asyncio.Lock(),
+            SHORT: asyncio.Lock(),
+        }
+        self._chasing_directions: Dict[str, int] = {LONG: 0, SHORT: 0}
+        self._last_known_sl: Dict[str, float] = {}
         self._last_pos_snapshot: str = ""
         self.last_evaluated_5m_ms: int = 0
         self._last_signal_close: Optional[float] = None
@@ -583,6 +590,8 @@ class Exchange:
         open_pos: List[dict] = []
         open_sl: List[dict] = []
         open_limits: List[dict] = []
+        raw_pos_by_dir: Dict[str, Tuple[float, float]] = {}
+        raw_sl_by_dir: Dict[str, float] = {}
         had_error = False
 
         try:
@@ -594,11 +603,19 @@ class Exchange:
                 )
                 if contracts <= 0:
                     continue
+                pos_side_raw = str(info.get("positionSide", p.get("side", ""))).upper()
+                entry_px = self._safe_float(info.get("averagePrice") or p.get("entryPrice"))
+                dir_key = pos_side_raw.lower()
+                if dir_key in (LONG, SHORT):
+                    prev_c, prev_ep = raw_pos_by_dir.get(dir_key, (0.0, entry_px))
+                    new_c = prev_c + contracts
+                    avg_ep = ((prev_c * prev_ep) + (contracts * entry_px)) / new_c if new_c > 0 else entry_px
+                    raw_pos_by_dir[dir_key] = (new_c, avg_ep)
                 open_pos.append(
                     {
-                        "Direction": str(info.get("positionSide", p.get("side", ""))).upper(),
+                        "Direction": pos_side_raw,
                         "Contracts": round(contracts, 2),
-                        "Entry Price": f"$ {round(self._safe_float(info.get('averagePrice') or p.get('entryPrice')), prec):,}",
+                        "Entry Price": f"$ {round(entry_px, prec):,}",
                         "Liquidation Price": f"$ {round(self._safe_float(info.get('liquidationPrice')), prec):,}",
                     }
                 )
@@ -617,10 +634,15 @@ class Exchange:
             for o in tpsl_orders or []:
                 info = o.get("info", {}) or {}
                 trigger_val = info.get("slTriggerPrice")
+                pos_side_raw = str(info.get("positionSide", "")).upper()
+                sl_size = self._safe_float(info.get("size"), self._safe_float(o.get("amount")))
+                dir_key = pos_side_raw.lower()
+                if dir_key in (LONG, SHORT) and trigger_val:
+                    raw_sl_by_dir[dir_key] = raw_sl_by_dir.get(dir_key, 0.0) + sl_size
                 open_sl.append(
                     {
-                        "Direction": str(info.get("positionSide", "")).upper(),
-                        "Contracts": round(self._safe_float(info.get("size")), 2),
+                        "Direction": pos_side_raw,
+                        "Contracts": round(sl_size, 2),
                         "Trigger Price": (
                             f"$ {round(self._safe_float(trigger_val), prec):,}"
                             if trigger_val
@@ -679,6 +701,8 @@ class Exchange:
                 self.notifier.positions(["No open positions or orders."])
             else:
                 self.notifier.positions([get_discord_table(payload)])
+
+        await self._check_and_repair_unprotected_positions(raw_pos_by_dir, raw_sl_by_dir)
 
     # ------------------------------------------------------------------
     # Strategy Logic (100% Exact v1 Entry/Exit/Sizing Rules)
@@ -1375,8 +1399,36 @@ class Exchange:
 
         return ("unknown", 0.0, 0.0)
 
+    def _has_active_entry_in_direction(self, direction: str) -> bool:
+        return (
+            self._chasing_directions.get(direction, 0) > 0
+            or direction in self._active_entry_directions.values()
+        )
+
+    async def _get_direction_position_contracts(self, direction: str) -> Optional[float]:
+        """Return total live open contracts for `direction`, or None if unavailable."""
+        if not hasattr(self.exchange, "fetch_positions"):
+            return None
+        try:
+            positions = await self.exchange.fetch_positions(symbols=[self.cfg.ticker])
+            total = 0.0
+            for p in positions or []:
+                info = p.get("info", {}) or {}
+                pos_side = str(info.get("positionSide", p.get("side", ""))).lower()
+                if pos_side and pos_side != direction:
+                    continue
+                contracts = abs(
+                    self._safe_float(p.get("contracts"), self._safe_float(info.get("positions")))
+                )
+                if contracts > 0:
+                    total += contracts
+            return round(total, 6)
+        except Exception as exc:
+            logger.warning(f"Error fetching live position size ({direction}): {exc}")
+            return None
+
     async def _get_direction_tpsl_snapshot(self, direction: str) -> Dict[str, float]:
-        """Return {order_id: size} for currently open TPSL orders matching direction."""
+        """Return {order_id: size} for currently open TPSL SL orders matching direction."""
         snapshot: Dict[str, float] = {}
         try:
             tpsl_orders = await self.exchange.fetch_open_orders(
@@ -1387,6 +1439,9 @@ class Exchange:
                 pos_side = str(info.get("positionSide", "")).lower()
                 if pos_side and pos_side != direction:
                     continue
+                # Exclude TP-only TPSL orders (keep mocks that omit trigger prices)
+                if info.get("tpTriggerPrice") and not info.get("slTriggerPrice"):
+                    continue
                 oid = str(order.get("id") or info.get("tpslId") or "")
                 if not oid:
                     continue
@@ -1395,6 +1450,148 @@ class Exchange:
         except Exception as exc:
             logger.warning(f"Error fetching TPSL snapshot ({direction}): {exc}")
         return snapshot
+
+    async def _place_native_tpsl_sl(
+        self,
+        setup_id: str,
+        direction: str,
+        amount: float,
+        sl_price: float,
+        reason: str = "backup",
+    ) -> bool:
+        """Place a native BloFin TPSL market stop-loss order (visible in Positions & Discord)."""
+        sl_amount = self._round_contracts(amount)
+        if sl_amount < self.min_contracts - EPS:
+            return True
+
+        close_side = "sell" if direction == LONG else "buy"
+        last_err: Optional[Exception] = None
+        for attempt in range(1, ORDER_RETRY_ATTEMPTS + 1):
+            try:
+                await self.exchange.create_order(
+                    symbol=self.cfg.ticker,
+                    type="market",
+                    side=close_side,
+                    amount=sl_amount,
+                    params={
+                        "tpsl": True,
+                        "hedged": True,
+                        "marginMode": "isolated",
+                        "positionSide": direction,
+                        "reduceOnly": True,
+                        "stopLossPrice": sl_price,
+                    },
+                )
+                logger.info(
+                    f"[{setup_id}] Native TPSL SL ({reason}) placed for {sl_amount:g} "
+                    f"contract(s) ({direction.upper()}) @ {self._format_price(sl_price)}"
+                )
+                return True
+            except Exception as exc:
+                last_err = exc
+                logger.error(
+                    f"[{setup_id}] Native TPSL SL ({reason}) attempt "
+                    f"{attempt}/{ORDER_RETRY_ATTEMPTS} failed: {exc}"
+                )
+                if attempt < ORDER_RETRY_ATTEMPTS:
+                    await asyncio.sleep(ORDER_RETRY_DELAY_SEC)
+
+        self.notifier.heartbeat(
+            [
+                f"URGENT: Failed placing {reason} Stop Loss for {setup_id} ({direction.upper()}) "
+                f"size={sl_amount:g} @ {self._format_price(sl_price)}:",
+                str(last_err),
+            ],
+            mention=True,
+        )
+        return False
+
+    async def _check_and_repair_unprotected_positions(
+        self,
+        raw_pos_by_dir: Dict[str, Tuple[float, float]],
+        raw_sl_by_dir: Dict[str, float],
+    ) -> None:
+        """60s SL watchdog: detect any uncovered open contracts and place emergency native TPSL SL."""
+        if self.cfg.dry_run or not self.cfg.enable_sl_watchdog:
+            return
+
+        for direction, (pos_contracts, entry_px) in raw_pos_by_dir.items():
+            if pos_contracts < self.min_contracts - EPS:
+                continue
+            if self._has_active_entry_in_direction(direction):
+                continue
+
+            initial_covered = raw_sl_by_dir.get(direction, 0.0)
+            initial_gap = self._round_contracts(pos_contracts - initial_covered)
+            if initial_gap < self.min_contracts - EPS:
+                continue
+
+            async with self._sl_locks[direction]:
+                if self._has_active_entry_in_direction(direction):
+                    continue
+
+                live_pos = await self._get_direction_position_contracts(direction)
+                if live_pos is None:
+                    continue
+                live_tpsl = await self._get_direction_tpsl_snapshot(direction)
+                live_covered = sum(live_tpsl.values())
+                live_uncovered = self._round_contracts(live_pos - live_covered)
+                if live_uncovered < self.min_contracts - EPS:
+                    continue
+
+                quote = await self.get_bid_ask()
+                cur_px = (
+                    (quote[0] if direction == LONG else quote[1])
+                    if quote is not None
+                    else entry_px
+                )
+                if cur_px <= 0:
+                    cur_px = entry_px
+
+                candidate = self._last_known_sl.get(direction)
+                use_candidate = False
+                if candidate is not None and candidate > 0 and cur_px > 0:
+                    if direction == LONG and (cur_px * 0.85 <= candidate < cur_px * 0.999):
+                        use_candidate = True
+                    elif direction == SHORT and (cur_px * 1.001 < candidate <= cur_px * 1.15):
+                        use_candidate = True
+
+                if use_candidate and candidate is not None:
+                    emergency_sl = round(candidate, self.cfg.price_precision)
+                else:
+                    pct = self.cfg.sl_watchdog_fallback_pct
+                    base_px = entry_px if entry_px > 0 else cur_px
+                    if direction == LONG:
+                        fb = base_px * (1.0 - pct / 100.0)
+                        emergency_sl = round(min(fb, cur_px * 0.997), self.cfg.price_precision)
+                    else:
+                        fb = base_px * (1.0 + pct / 100.0)
+                        emergency_sl = round(max(fb, cur_px * 1.003), self.cfg.price_precision)
+
+                logger.warning(
+                    f"[WATCHDOG] Unprotected {direction.upper()} position detected: "
+                    f"pos={live_pos:g}, covered={live_covered:g}, uncovered={live_uncovered:g} "
+                    f"— placing emergency native TPSL SL @ {self._format_price(emergency_sl)}"
+                )
+                repaired = await self._place_native_tpsl_sl(
+                    setup_id=f"watchdog-{direction}",
+                    direction=direction,
+                    amount=live_uncovered,
+                    sl_price=emergency_sl,
+                    reason="watchdog",
+                )
+                status = (
+                    f"Placed emergency SL for {live_uncovered:g} @ {self._format_price(emergency_sl)}"
+                    if repaired
+                    else f"FAILED placing emergency SL for {live_uncovered:g} @ {self._format_price(emergency_sl)}"
+                )
+                self.notifier.heartbeat(
+                    [
+                        f"URGENT SL Watchdog ({direction.upper()}): "
+                        f"pos={live_pos:g}, covered={live_covered:g}, uncovered={live_uncovered:g}. {status}."
+                    ],
+                    mention=True,
+                )
 
     async def _cancel_and_reconcile(
         self, order_id: str, fallback_price: float
@@ -1424,57 +1621,49 @@ class Exchange:
         total_filled: float,
         final_sl: float,
         tpsl_before: Dict[str, float],
+        explicit_sl_placed: float = 0.0,
     ) -> bool:
-        """Verify new TPSL SL orders cover total_filled; place backup SL if short."""
-        tpsl_after = await self._get_direction_tpsl_snapshot(direction)
-        covered = sum(
-            size for oid, size in tpsl_after.items() if oid not in tpsl_before
-        )
-        uncovered = self._round_contracts(total_filled - covered)
-        if uncovered < self.min_contracts - EPS:
-            return True
-
-        logger.warning(
-            f"[{setup_id}] SL coverage gap detected: filled={total_filled}, "
-            f"covered={covered}, placing backup SL for {uncovered} contract(s) @ {self._format_price(final_sl)}"
-        )
-        close_side = "sell" if direction == LONG else "buy"
-        last_err: Optional[Exception] = None
-        for attempt in range(1, ORDER_RETRY_ATTEMPTS + 1):
-            try:
-                await self.exchange.create_order(
-                    symbol=self.cfg.ticker,
-                    type="market",
-                    side=close_side,
-                    amount=uncovered,
-                    params={
-                        "marginMode": "isolated",
-                        "positionSide": direction,
-                        "reduceOnly": True,
-                        "stopLossPrice": final_sl,
-                    },
-                )
+        """Reconcile SL coverage under a per-direction lock using live exchange truth."""
+        async with self._sl_locks[direction]:
+            if self._chasing_directions.get(direction, 0) > 0:
                 logger.info(
-                    f"[{setup_id}] Backup SL placed for {uncovered} contract(s) @ {self._format_price(final_sl)}"
+                    f"[{setup_id}] Another {direction.upper()} chase is still active; "
+                    f"deferring final exchange-truth SL reconciliation."
                 )
                 return True
-            except Exception as exc:
-                last_err = exc
-                logger.error(
-                    f"[{setup_id}] Backup SL attempt {attempt}/{ORDER_RETRY_ATTEMPTS} failed: {exc}"
-                )
-                if attempt < ORDER_RETRY_ATTEMPTS:
-                    await asyncio.sleep(ORDER_RETRY_DELAY_SEC)
 
-        self.notifier.heartbeat(
-            [
-                f"URGENT: Failed placing backup Stop Loss for {setup_id} ({direction.upper()}) "
-                f"size={uncovered:g} @ {self._format_price(final_sl)}:",
-                str(last_err),
-            ],
-            mention=True,
-        )
-        return False
+            if SL_SETTLE_DELAY_SEC > 0:
+                await asyncio.sleep(SL_SETTLE_DELAY_SEC)
+
+            tpsl_after = await self._get_direction_tpsl_snapshot(direction)
+            open_pos = await self._get_direction_position_contracts(direction)
+
+            if open_pos is not None and open_pos >= self.min_contracts - EPS:
+                total_covered = sum(tpsl_after.values())
+                uncovered = self._round_contracts(open_pos - total_covered)
+                detail = f"pos={open_pos}, covered={total_covered}"
+            else:
+                delta_covered = sum(
+                    size for oid, size in tpsl_after.items() if oid not in tpsl_before
+                )
+                effective_covered = max(delta_covered, explicit_sl_placed)
+                uncovered = self._round_contracts(total_filled - effective_covered)
+                detail = f"filled={total_filled}, covered={effective_covered}"
+
+            if uncovered < self.min_contracts - EPS:
+                return True
+
+            logger.warning(
+                f"[{setup_id}] SL coverage gap detected: {detail}, "
+                f"placing backup native TPSL SL for {uncovered} contract(s) @ {self._format_price(final_sl)}"
+            )
+            return await self._place_native_tpsl_sl(
+                setup_id=setup_id,
+                direction=direction,
+                amount=uncovered,
+                sl_price=final_sl,
+                reason="backup",
+            )
 
     async def _place_tp_with_retries(
         self,
@@ -1570,6 +1759,7 @@ class Exchange:
         trigger_price = initial_quote[0] if direction == LONG else initial_quote[1]
         maker_filled = 0.0
         taker_filled = 0.0
+        explicit_sl_placed = 0.0
         weighted_price_sum = 0.0
         remaining = round(amount, 6)
 
@@ -1583,192 +1773,222 @@ class Exchange:
             f"interval={self.cfg.limit_chase_interval_sec:g}s, max_slip={self.cfg.limit_chase_max_slippage_pct:g}%)"
         )
 
-        while remaining >= self.min_contracts - EPS and loop.time() < deadline:
-            quote_tuple = await self.get_bid_ask()
-            if quote_tuple is None:
-                sleep_for = min(1.0, max(0.0, deadline - loop.time()))
-                if sleep_for > 0:
-                    await asyncio.sleep(sleep_for)
-                continue
-
-            quote = round(
-                quote_tuple[0] if direction == LONG else quote_tuple[1],
-                self.cfg.price_precision,
-            )
-            slippage_pct = abs(quote - trigger_price) / trigger_price * 100.0
-            if slippage_pct > self.cfg.limit_chase_max_slippage_pct:
-                logger.warning(
-                    f"[{setup_id}] Chase slippage cap hit ({slippage_pct:.3f}% > "
-                    f"{self.cfg.limit_chase_max_slippage_pct:g}%) at {self._format_price(quote)}"
-                )
-                slippage_exceeded = True
-                break
-
-            if active_order_id is None:
-                leg_amount = self._round_contracts(remaining)
-                if leg_amount < self.min_contracts - EPS:
-                    break
-                leg_sl, _ = self.get_sl_and_tp_price(
-                    direction, quote, stoploss_percentage, takeprofit_percentage
-                )
-                try:
-                    # CRITICAL for CCXT BloFin: use type="limit" + params["orderType"]="post_only"
-                    # (do NOT pass postOnly=True in params, which sets a bogus request["type"] field).
-                    order = await self.exchange.create_order(
-                        symbol=self.cfg.ticker,
-                        type="limit",
-                        side=entry_side,
-                        amount=leg_amount,
-                        price=quote,
-                        params={
-                            "marginMode": "isolated",
-                            "positionSide": direction,
-                            "orderType": "post_only",
-                            "stopLoss": {
-                                "reduceOnly": True,
-                                "triggerPrice": leg_sl,
-                            },
-                        },
-                    )
-                    active_order_id = str(order.get("id", ""))
-                    active_order_price = quote
-                    logger.info(
-                        f"[{setup_id}] Placed post-only {direction.upper()} {active_order_id}: "
-                        f"{leg_amount:g} contract(s) @ {self._format_price(quote)} (SL={self._format_price(leg_sl)})"
-                    )
-                except Exception as exc:
-                    if _is_post_only_rejection(exc):
-                        logger.info(
-                            f"[{setup_id}] Post-only rejected @ {self._format_price(quote)} "
-                            f"(book crossed) — retrying next tick."
-                        )
-                    else:
-                        logger.error(
-                            f"[{setup_id}] Post-only placement error: {exc}"
-                        )
+        self._chasing_directions[direction] = self._chasing_directions.get(direction, 0) + 1
+        try:
+            while remaining >= self.min_contracts - EPS and loop.time() < deadline:
+                quote_tuple = await self.get_bid_ask()
+                if quote_tuple is None:
                     sleep_for = min(1.0, max(0.0, deadline - loop.time()))
                     if sleep_for > 0:
                         await asyncio.sleep(sleep_for)
                     continue
 
-            sleep_for = min(
-                self.cfg.limit_chase_interval_sec, max(0.0, deadline - loop.time())
-            )
-            if sleep_for > 0:
-                await asyncio.sleep(sleep_for)
-
-            status, filled, avg = await self._fetch_order_state(active_order_id)
-            if status != "open":
-                if filled > 0:
-                    fill_price = avg if avg > 0 else float(active_order_price or quote)
-                    maker_filled = round(maker_filled + filled, 6)
-                    weighted_price_sum += filled * fill_price
-                    remaining = round(amount - (maker_filled + taker_filled), 6)
-                    logger.info(
-                        f"[{setup_id}] Post-only order {active_order_id} {status}: "
-                        f"filled {filled:g} @ {self._format_price(fill_price)} (remaining={remaining:g})"
-                    )
-                else:
-                    logger.info(
-                        f"[{setup_id}] Post-only order {active_order_id} ended with status={status}, filled=0"
-                    )
-                active_order_id = None
-                active_order_price = None
-                if remaining < self.min_contracts - EPS:
-                    break
-                continue
-
-            # Still open: check if the best quote moved away from our resting price
-            fresh = await self.get_bid_ask()
-            if fresh is None:
-                continue
-            new_quote = round(
-                fresh[0] if direction == LONG else fresh[1],
-                self.cfg.price_precision,
-            )
-            price_moved_away = active_order_price is not None and (
-                (direction == LONG and new_quote > active_order_price)
-                or (direction == SHORT and new_quote < active_order_price)
-            )
-            if price_moved_away:
-                logger.info(
-                    f"[{setup_id}] Best {'bid' if direction == LONG else 'ask'} moved "
-                    f"{self._format_price(active_order_price)} -> {self._format_price(new_quote)}; canceling to re-quote."
+                quote = round(
+                    quote_tuple[0] if direction == LONG else quote_tuple[1],
+                    self.cfg.price_precision,
                 )
+                slippage_pct = abs(quote - trigger_price) / trigger_price * 100.0
+                if slippage_pct > self.cfg.limit_chase_max_slippage_pct:
+                    logger.warning(
+                        f"[{setup_id}] Chase slippage cap hit ({slippage_pct:.3f}% > "
+                        f"{self.cfg.limit_chase_max_slippage_pct:g}%) at {self._format_price(quote)}"
+                    )
+                    slippage_exceeded = True
+                    break
+
+                if active_order_id is None:
+                    leg_amount = self._round_contracts(remaining)
+                    if leg_amount < self.min_contracts - EPS:
+                        break
+                    leg_sl, _ = self.get_sl_and_tp_price(
+                        direction, quote, stoploss_percentage, takeprofit_percentage
+                    )
+                    try:
+                        # CRITICAL for CCXT BloFin: use type="limit" + params["orderType"]="post_only"
+                        # (do NOT pass postOnly=True in params, which sets a bogus request["type"] field).
+                        order = await self.exchange.create_order(
+                            symbol=self.cfg.ticker,
+                            type="limit",
+                            side=entry_side,
+                            amount=leg_amount,
+                            price=quote,
+                            params={
+                                "marginMode": "isolated",
+                                "positionSide": direction,
+                                "orderType": "post_only",
+                                "stopLoss": {
+                                    "reduceOnly": True,
+                                    "triggerPrice": leg_sl,
+                                },
+                            },
+                        )
+                        active_order_id = str(order.get("id", ""))
+                        active_order_price = quote
+                        logger.info(
+                            f"[{setup_id}] Placed post-only {direction.upper()} {active_order_id}: "
+                            f"{leg_amount:g} contract(s) @ {self._format_price(quote)} (SL={self._format_price(leg_sl)})"
+                        )
+                    except Exception as exc:
+                        if _is_post_only_rejection(exc):
+                            logger.info(
+                                f"[{setup_id}] Post-only rejected @ {self._format_price(quote)} "
+                                f"(book crossed) — retrying next tick."
+                            )
+                        else:
+                            logger.error(
+                                f"[{setup_id}] Post-only placement error: {exc}"
+                            )
+                        sleep_for = min(1.0, max(0.0, deadline - loop.time()))
+                        if sleep_for > 0:
+                            await asyncio.sleep(sleep_for)
+                        continue
+
+                sleep_for = min(
+                    self.cfg.limit_chase_interval_sec, max(0.0, deadline - loop.time())
+                )
+                if sleep_for > 0:
+                    await asyncio.sleep(sleep_for)
+
+                status, filled, avg = await self._fetch_order_state(active_order_id)
+                if status != "open":
+                    if filled > 0:
+                        fill_price = avg if avg > 0 else float(active_order_price or quote)
+                        maker_filled = round(maker_filled + filled, 6)
+                        weighted_price_sum += filled * fill_price
+                        remaining = round(amount - (maker_filled + taker_filled), 6)
+                        logger.info(
+                            f"[{setup_id}] Post-only order {active_order_id} {status}: "
+                            f"filled {filled:g} @ {self._format_price(fill_price)} (remaining={remaining:g})"
+                        )
+                    else:
+                        logger.info(
+                            f"[{setup_id}] Post-only order {active_order_id} ended with status={status}, filled=0"
+                        )
+                    active_order_id = None
+                    active_order_price = None
+                    if remaining < self.min_contracts - EPS:
+                        break
+                    continue
+
+                # Still open: check if the best quote moved away from our resting price
+                fresh = await self.get_bid_ask()
+                if fresh is None:
+                    continue
+                new_quote = round(
+                    fresh[0] if direction == LONG else fresh[1],
+                    self.cfg.price_precision,
+                )
+                price_moved_away = active_order_price is not None and (
+                    (direction == LONG and new_quote > active_order_price)
+                    or (direction == SHORT and new_quote < active_order_price)
+                )
+                if price_moved_away:
+                    logger.info(
+                        f"[{setup_id}] Best {'bid' if direction == LONG else 'ask'} moved "
+                        f"{self._format_price(active_order_price)} -> {self._format_price(new_quote)}; canceling to re-quote."
+                    )
+                    filled_on_cancel, avg_on_cancel = await self._cancel_and_reconcile(
+                        active_order_id, float(active_order_price or new_quote)
+                    )
+                    if filled_on_cancel > 0:
+                        maker_filled = round(maker_filled + filled_on_cancel, 6)
+                        weighted_price_sum += filled_on_cancel * avg_on_cancel
+                        remaining = round(amount - (maker_filled + taker_filled), 6)
+                        if filled_on_cancel >= self.min_contracts - EPS:
+                            partial_sl, _ = self.get_sl_and_tp_price(
+                                direction, avg_on_cancel, stoploss_percentage, takeprofit_percentage
+                            )
+                            if await self._place_native_tpsl_sl(
+                                setup_id=setup_id,
+                                direction=direction,
+                                amount=filled_on_cancel,
+                                sl_price=partial_sl,
+                                reason="partial-fill",
+                            ):
+                                explicit_sl_placed = round(explicit_sl_placed + filled_on_cancel, 6)
+                    active_order_id = None
+                    active_order_price = None
+
+            # Post-loop cleanup: cancel any still-resting post-only order and reconcile exact fill
+            if active_order_id is not None:
                 filled_on_cancel, avg_on_cancel = await self._cancel_and_reconcile(
-                    active_order_id, float(active_order_price or new_quote)
+                    active_order_id, float(active_order_price or trigger_price)
                 )
                 if filled_on_cancel > 0:
                     maker_filled = round(maker_filled + filled_on_cancel, 6)
                     weighted_price_sum += filled_on_cancel * avg_on_cancel
                     remaining = round(amount - (maker_filled + taker_filled), 6)
+                    if filled_on_cancel >= self.min_contracts - EPS:
+                        partial_sl, _ = self.get_sl_and_tp_price(
+                            direction, avg_on_cancel, stoploss_percentage, takeprofit_percentage
+                        )
+                        if await self._place_native_tpsl_sl(
+                            setup_id=setup_id,
+                            direction=direction,
+                            amount=filled_on_cancel,
+                            sl_price=partial_sl,
+                            reason="partial-fill",
+                        ):
+                            explicit_sl_placed = round(explicit_sl_placed + filled_on_cancel, 6)
                 active_order_id = None
                 active_order_price = None
 
-        # Post-loop cleanup: cancel any still-resting post-only order and reconcile exact fill
-        if active_order_id is not None:
-            filled_on_cancel, avg_on_cancel = await self._cancel_and_reconcile(
-                active_order_id, float(active_order_price or trigger_price)
-            )
-            if filled_on_cancel > 0:
-                maker_filled = round(maker_filled + filled_on_cancel, 6)
-                weighted_price_sum += filled_on_cancel * avg_on_cancel
-                remaining = round(amount - (maker_filled + taker_filled), 6)
-            active_order_id = None
-            active_order_price = None
-
-        # Market fallback for ONLY the remaining unfilled contracts
-        if remaining >= self.min_contracts - EPS and self.cfg.limit_chase_market_fallback:
-            mkt_amt = self._round_contracts(remaining)
-            fresh = await self.get_bid_ask()
-            est_price = (
-                (fresh[1] if direction == LONG else fresh[0])
-                if fresh is not None
-                else trigger_price
-            )
-            mkt_sl, _ = self.get_sl_and_tp_price(
-                direction, est_price, stoploss_percentage, takeprofit_percentage
-            )
-            reason = "slippage cap" if slippage_exceeded else "timeout"
-            logger.info(
-                f"[{setup_id}] Limit chase {reason} — market fallback for remaining "
-                f"{mkt_amt:g} contract(s) (est={self._format_price(est_price)})"
-            )
-            try:
-                mkt_order = await self.exchange.create_order(
-                    symbol=self.cfg.ticker,
-                    type="market",
-                    side=entry_side,
-                    amount=mkt_amt,
-                    params={
-                        "marginMode": "isolated",
-                        "positionSide": direction,
-                        "stopLoss": {"reduceOnly": True, "triggerPrice": mkt_sl},
-                    },
+            # Market fallback for ONLY the remaining unfilled contracts
+            if remaining >= self.min_contracts - EPS and self.cfg.limit_chase_market_fallback:
+                mkt_amt = self._round_contracts(remaining)
+                fresh = await self.get_bid_ask()
+                est_price = (
+                    (fresh[1] if direction == LONG else fresh[0])
+                    if fresh is not None
+                    else trigger_price
                 )
-                mkt_id = str(mkt_order.get("id", ""))
-                await asyncio.sleep(1.5)
-                mkt_filled = self._safe_float(mkt_order.get("filled"), 0.0)
-                mkt_avg = self._safe_float(mkt_order.get("average"), 0.0)
-                if mkt_id and (mkt_filled <= 0 or mkt_avg <= 0):
-                    _, polled_filled, polled_avg = await self._fetch_order_state(mkt_id)
-                    if polled_filled > 0:
-                        mkt_filled = polled_filled
-                    if polled_avg > 0:
-                        mkt_avg = polled_avg
-                if mkt_filled <= 0:
-                    mkt_filled = mkt_amt
-                if mkt_avg <= 0:
-                    mkt_avg = est_price
-                taker_filled = round(taker_filled + mkt_filled, 6)
-                weighted_price_sum += mkt_filled * mkt_avg
-                remaining = round(amount - (maker_filled + taker_filled), 6)
-            except Exception as exc:
-                logger.error(f"[{setup_id}] Market fallback order failed: {exc}")
-                self.notifier.heartbeat(
-                    [f"URGENT: Market fallback failed for {setup_id} ({direction.upper()}):", str(exc)],
-                    mention=True,
+                mkt_sl, _ = self.get_sl_and_tp_price(
+                    direction, est_price, stoploss_percentage, takeprofit_percentage
                 )
+                reason = "slippage cap" if slippage_exceeded else "timeout"
+                logger.info(
+                    f"[{setup_id}] Limit chase {reason} — market fallback for remaining "
+                    f"{mkt_amt:g} contract(s) (est={self._format_price(est_price)})"
+                )
+                try:
+                    mkt_order = await self.exchange.create_order(
+                        symbol=self.cfg.ticker,
+                        type="market",
+                        side=entry_side,
+                        amount=mkt_amt,
+                        params={
+                            "marginMode": "isolated",
+                            "positionSide": direction,
+                            "stopLoss": {"reduceOnly": True, "triggerPrice": mkt_sl},
+                        },
+                    )
+                    mkt_id = str(mkt_order.get("id", ""))
+                    await asyncio.sleep(1.5)
+                    mkt_filled = self._safe_float(mkt_order.get("filled"), 0.0)
+                    mkt_avg = self._safe_float(mkt_order.get("average"), 0.0)
+                    if mkt_id and (mkt_filled <= 0 or mkt_avg <= 0):
+                        _, polled_filled, polled_avg = await self._fetch_order_state(mkt_id)
+                        if polled_filled > 0:
+                            mkt_filled = polled_filled
+                        if polled_avg > 0:
+                            mkt_avg = polled_avg
+                    if mkt_filled <= 0:
+                        mkt_filled = mkt_amt
+                    if mkt_avg <= 0:
+                        mkt_avg = est_price
+                    taker_filled = round(taker_filled + mkt_filled, 6)
+                    weighted_price_sum += mkt_filled * mkt_avg
+                    remaining = round(amount - (maker_filled + taker_filled), 6)
+                except Exception as exc:
+                    logger.error(f"[{setup_id}] Market fallback order failed: {exc}")
+                    self.notifier.heartbeat(
+                        [f"URGENT: Market fallback failed for {setup_id} ({direction.upper()}):", str(exc)],
+                        mention=True,
+                    )
+        finally:
+            self._chasing_directions[direction] = max(
+                0, self._chasing_directions.get(direction, 0) - 1
+            )
 
         duration_sec = loop.time() - start_mono
         total_filled = round(maker_filled + taker_filled, 6)
@@ -1808,6 +2028,7 @@ class Exchange:
         final_sl, final_tp = self.get_sl_and_tp_price(
             direction, actual_avg_price, stoploss_percentage, takeprofit_percentage
         )
+        self._last_known_sl[direction] = final_sl
 
         # Ensure SL covers the exact total filled quantity, then place TP from actual avg fill price
         await self._ensure_sl_coverage(
@@ -1816,6 +2037,7 @@ class Exchange:
             total_filled=total_filled,
             final_sl=final_sl,
             tpsl_before=tpsl_before,
+            explicit_sl_placed=explicit_sl_placed,
         )
         await self._place_tp_with_retries(
             setup_id=setup_id,
@@ -1921,6 +2143,7 @@ class Exchange:
             final_sl, final_tp = self.get_sl_and_tp_price(
                 direction, actual_avg, stoploss_percentage, takeprofit_percentage
             )
+            self._last_known_sl[direction] = final_sl
             await self._place_tp_with_retries(
                 setup_id=setup_id,
                 direction=direction,
