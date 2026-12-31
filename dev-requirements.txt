@@ -1,8 +1,0 @@
-ccxt
-discord
-numpy
-pandas
-python-decouple
-PyYAML
-requests
-urllib3

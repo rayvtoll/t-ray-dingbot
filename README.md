@@ -11,11 +11,37 @@ For BloFin discount you can use my referral link if you like: TdkPZp
 
 ## To get started
 
-    python -m venv venv
-    source venv/bin/activate
-    pip install --upgrade pip
-    pip install -r requirements.txt
-    python .
+### macOS Local Dev & Upgrading
+
+Requires [`uv`](https://docs.astral.sh/uv/) (`brew install uv`).
+
+```bash
+# Install exact dependencies from cross-platform uv.lock
+uv sync
+
+# Run bot or tests
+uv run python .
+uv run python -m unittest discover -s tests -v
+
+# Upgrade dependencies, regenerate uv.lock, sync & test
+uv lock --upgrade && uv sync
+uv run python -m unittest discover -s tests -v
+# Then: git add pyproject.toml uv.lock && git commit && git push
+```
+
+### Linux Production Laptop Setup & Deploy
+
+```bash
+# One-time: install uv
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# First install / every deploy
+git pull && uv sync --frozen
+
+# Run (either command works — systemd/cron can keep using .venv/bin/python)
+uv run python .
+# or: .venv/bin/python .
+```
 
 ## Variables
 
